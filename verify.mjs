@@ -1764,6 +1764,97 @@ check(numFlat.slice(-4).filter(t => /\b1\b|\b2\b/.test(t)).length === 2,
     '正文的頁碼是 1、2', JSON.stringify(numFlat.slice(-4)));
 check(errors13.length === 0, '分節編號流程沒有 pageerror／console error', errors13.slice(0, 2).join(' | '));
 
+// ── 壓縮檔案大小：同一張大 JPEG 用在 3 頁＋一張 Flate 圖。
+//    逐頁 copyPages 會讓 JPEG 被複製 3 份 → 無損模式要合併回 1 份；標準模式還要把圖縮小重壓。
+const pageC = await browser.newPage();
+const errorsC = [];
+pageC.on('pageerror', e => errorsC.push('PAGEERROR ' + e.message));
+pageC.on('console', m => { if (m.type() === 'error') errorsC.push(m.text()); });
+await pageC.goto(BASE + '/index.html', { waitUntil: 'load' });
+// 在瀏覽器裡畫雜訊圖再編碼（Node 沒有 canvas）；雜訊讓 JPEG 壓不太下去，才看得出重壓的效果
+const imgs = await pageC.evaluate(async () => {
+    const draw = (w, h) => {
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        const g = c.getContext('2d'); const d = g.createImageData(w, h);
+        for (let i = 0; i < d.data.length; i++) d.data[i] = (i % 4 === 3) ? 255 : (Math.random() * 255) | 0;
+        g.putImageData(d, 0, 0); return c;
+    };
+    const b64 = (blob) => blob.arrayBuffer().then(b => { const u = new Uint8Array(b); let s = ''; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); return btoa(s); });
+    const jpg = await new Promise(r => draw(3200, 3200).toBlob(r, 'image/jpeg', 0.95));
+    const png = await new Promise(r => draw(800, 800).toBlob(r, 'image/png'));
+    return { jpg: await b64(jpg), png: await b64(png) };
+});
+const compDoc = await PDFDocument.create();
+const jpgImg = await compDoc.embedJpg(Buffer.from(imgs.jpg, 'base64'));
+const pngImg = await compDoc.embedPng(Buffer.from(imgs.png, 'base64'));
+const compFont = await compDoc.embedFont(StandardFonts.Helvetica);
+for (let i = 0; i < 3; i++) {
+    const p = compDoc.addPage([595, 842]);
+    p.drawImage(jpgImg, { x: 50, y: 300, width: 495, height: 495 });
+    if (i === 0) p.drawImage(pngImg, { x: 50, y: 50, width: 200, height: 200 });
+    p.drawText(`compress-text-${i + 1}`, { x: 60, y: 820, size: 12, font: compFont });
+}
+const compFixture = join(await mkdtemp(join(tmpdir(), 'pdfrec-')), 'Comp.pdf');
+await writeFile(compFixture, await compDoc.save());
+await pageC.setInputFiles('#fileInput', [compFixture], { timeout: 20000 });
+await pageC.waitForFunction(() => /載入完成|累計/.test(document.getElementById('progress').textContent), null, { timeout: 120000 });
+await pageC.evaluate(() => { const cb = document.getElementById('selectAllSource'); cb.checked = true; toggleSelectAllSource(cb); });
+await pageC.click('button:has-text("加入右側")');
+await pageC.waitForTimeout(400);
+async function generateWith(level) {
+    await pageC.evaluate((lv) => {
+        document.querySelectorAll('dialog[open]').forEach(d => d.close());
+        document.getElementById('progress').textContent = '';
+        const cb = document.getElementById('enableCompressCheckbox');
+        cb.checked = !!lv; cb.dispatchEvent(new Event('change', { bubbles: true }));
+        if (lv) document.getElementById('compressLevelSelect').value = lv;
+    }, level);
+    await pageC.click('#generateBtn');
+    await pageC.waitForFunction(() => /預覽生成成功|生成失敗/.test(document.getElementById('progress').textContent), null, { timeout: 180000 });
+    return pageC.evaluate(async () => {
+        const buf = await (await fetch(document.getElementById('previewFrame').src)).arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let s = '';
+        for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+        return btoa(s);
+    });
+}
+const sizeOf = (b64) => Buffer.from(b64, 'base64').length;
+const compPlainB64 = await generateWith(null);
+const compLosslessB64 = await generateWith('lossless');
+const compMediumB64 = await generateWith('medium');
+const [plainSize, losslessSize, mediumSize] = [compPlainB64, compLosslessB64, compMediumB64].map(sizeOf);
+const sizes = `未壓縮 ${plainSize}、無損 ${losslessSize}、標準 ${mediumSize}`;
+console.log(`  （${sizes}）`);
+check(losslessSize < plainSize * 0.5, '無損壓縮把重複 3 份的圖片合併（檔案小於一半）', sizes);
+check(mediumSize < losslessSize * 0.7, '標準壓縮再把大圖縮小重壓', sizes);
+const compMediumDoc = await PDFDocument.load(Buffer.from(compMediumB64, 'base64'));
+check(compMediumDoc.getPageCount() === 3, '壓縮後頁數不變', `${compMediumDoc.getPageCount()}`);
+const compImgSizes = [];
+for (const [, obj] of compMediumDoc.context.enumerateIndirectObjects()) {
+    const d = obj.dict;
+    if (d && d.get(PDFName.of('Subtype')) === PDFName.of('Image')) {
+        compImgSizes.push(`${d.get(PDFName.of('Width'))}x${d.get(PDFName.of('Height'))}${d.get(PDFName.of('Filter'))}`);
+    }
+}
+check(compImgSizes.length >= 1 && compImgSizes.every(s => s.split(/x|\//).slice(0, 2).every(n => +n <= 2400)), '重壓後的圖片長邊不超過 2400 px', compImgSizes.join(','));
+check(compImgSizes.filter(s => s.endsWith('/DCTDecode')).length === 2, 'JPEG 與 Flate 圖都重壓成 JPEG', compImgSizes.join(','));
+const compTexts = (await readPageTexts(pageC, compMediumB64)).map(t => t.join(' '));
+check([1, 2, 3].every(n => compTexts[n - 1].includes(`compress-text-${n}`)), '壓縮後文字仍可抽取', JSON.stringify(compTexts));
+const compRendered = await pageC.evaluate(async (data64) => {
+    const bin = atob(data64); const data = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+    const doc = await window.pdfjsLib.getDocument({ data }).promise;
+    const pg = await doc.getPage(1); const vp = pg.getViewport({ scale: 0.5 });
+    const c = document.createElement('canvas'); c.width = vp.width; c.height = vp.height;
+    await pg.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+    const px = c.getContext('2d').getImageData(c.width / 2, c.height / 2, 1, 1).data; // 圖片中央
+    await doc.destroy();
+    return Array.from(px);
+}, compMediumB64);
+check(compRendered[3] === 255 && !(compRendered[0] > 250 && compRendered[1] > 250 && compRendered[2] > 250), '壓縮後圖片仍正常繪出（中央不是空白）', compRendered.join(','));
+check(errorsC.length === 0, '壓縮流程沒有 pageerror／console error', errorsC.slice(0, 2).join(' | '));
+
 await browser.close();
 server.close();
 

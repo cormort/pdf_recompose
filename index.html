@@ -482,6 +482,30 @@
                 </div>
             </div>
 
+            <div class="option-card">
+                <label>
+                    <input type="checkbox" id="enableCompressCheckbox">
+                    <span>🗜️ 壓縮檔案大小</span>
+                </label>
+                <p class="option-hint">合併重複的字型／圖片；選擇有損模式時再把內嵌圖片縮小重壓（掃描檔效果最明顯）。文字、搜尋與連結不受影響。</p>
+
+                <div id="compressSettingsPanel" class="toc-settings" style="display: none;">
+                    <div class="toc-settings-title">⚙️ 壓縮設定</div>
+                    <div class="toc-settings-grid">
+                        <div class="toc-field toc-field-full">
+                            <label>壓縮程度</label>
+                            <div class="toc-input-row">
+                                <select id="compressLevelSelect" class="toc-input">
+                                    <option value="lossless">無損（只合併重複資源）</option>
+                                    <option value="medium" selected>標準（圖片約 200 dpi）</option>
+                                    <option value="high">強力（圖片約 140 dpi，畫質較差）</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
             <div class="option-card keep-visible">
                 <label>
                     <input type="checkbox" id="addTocCheckbox">

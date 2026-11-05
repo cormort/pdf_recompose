@@ -371,6 +371,12 @@ window.onload = function() {
         });
     }
 
+    // 壓縮設定面板切換
+    const compressSettingsPanel = document.getElementById('compressSettingsPanel');
+    document.getElementById('enableCompressCheckbox').addEventListener('change', function() {
+        compressSettingsPanel.style.display = this.checked ? 'block' : 'none';
+    });
+
     // 浮水印設定面板切換
     const addWatermarkCheckbox = document.getElementById('addWatermarkCheckbox');
     if (addWatermarkCheckbox && watermarkSettingsPanel) {
@@ -998,6 +1004,177 @@ window.onload = function() {
         };
     }
 
+    // ======================================================
+    // === 壓縮檔案大小
+    // ======================================================
+    // lossless：只合併重複資源＋丟掉沒被引用的物件（逐頁 copyPages 會讓同一份字型／圖片被複製很多次）。
+    // medium／high：另外把內嵌圖片縮小並重壓成 JPEG。文字、向量、連結一律不動。
+    // ponytail: 用「長邊像素上限」近似解析度，不算圖片實際在頁面上的 DPI；小圖被放大印時可能多縮了一點。
+    const COMPRESS_LEVELS = {
+        lossless: null,
+        medium: { quality: 0.75, maxDim: 2400 },  // A4 長邊約 200 dpi
+        high: { quality: 0.55, maxDim: 1600 },    // 約 140 dpi，螢幕閱讀夠用
+    };
+
+    function readCompressConfig() {
+        if (!(document.getElementById('enableCompressCheckbox') || {}).checked) return null;
+        const level = document.getElementById('compressLevelSelect').value;
+        return level in COMPRESS_LEVELS ? { level, image: COMPRESS_LEVELS[level] } : null;
+    }
+
+    async function optimizePdf(doc, config) {
+        const stats = { merged: 0, removed: 0, images: 0 };
+        if (!config) return stats;
+        const { PDFDict, PDFArray, PDFRef, PDFStream, PDFRawStream, PDFName, PDFNumber } = PDFLib;
+        const ctx = doc.context;
+        await doc.flush(); // 先把待寫入的字型／圖片放進 context，下面才看得到、也不會被當成孤兒
+
+        // 走訪物件裡的所有 PDFRef；fn 回傳新的 ref 就就地替換
+        const walk = (obj, fn) => {
+            if (obj instanceof PDFStream) obj = obj.dict;
+            if (obj instanceof PDFDict) {
+                for (const [k, v] of obj.entries()) {
+                    if (v instanceof PDFRef) { const r = fn(v); if (r) obj.set(k, r); } else walk(v, fn);
+                }
+            } else if (obj instanceof PDFArray) {
+                for (let i = 0; i < obj.size(); i++) {
+                    const v = obj.get(i);
+                    if (v instanceof PDFRef) { const r = fn(v); if (r) obj.set(i, r); } else walk(v, fn);
+                }
+            }
+        };
+
+        // 1. 合併內容完全相同的 stream（字型檔、圖片、內容流）。
+        //    合併後引用它們的 stream 可能也變得相同（例如圖片＋同一個 SMask），所以重複到不再有變化。
+        for (let pass = 0; pass < 5; pass++) {
+            const seen = new Map();
+            const remap = new Map();
+            for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
+                if (!(obj instanceof PDFRawStream)) continue;
+                const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', obj.contents));
+                const key = obj.dict.toString() + '|' + Array.from(hash).join(',');
+                if (seen.has(key)) remap.set(ref, seen.get(key)); else seen.set(key, ref);
+            }
+            if (remap.size === 0) break;
+            for (const [, obj] of ctx.enumerateIndirectObjects()) walk(obj, r => remap.get(r));
+            for (const ref of remap.keys()) ctx.delete(ref);
+            stats.merged += remap.size;
+        }
+
+        // 2. 丟掉從 Root／Info 走不到的物件（例如拼版後被移除頁面留下的內容）
+        const reachable = new Set();
+        const mark = (ref) => {
+            if (!(ref instanceof PDFRef) || reachable.has(ref)) return;
+            reachable.add(ref);
+            walk(ctx.lookup(ref), r => { mark(r); });
+        };
+        mark(ctx.trailerInfo.Root);
+        mark(ctx.trailerInfo.Info);
+        for (const [ref] of ctx.enumerateIndirectObjects()) {
+            if (!reachable.has(ref)) { ctx.delete(ref); stats.removed++; }
+        }
+
+        // 3. 重壓圖片
+        if (!config.image) return stats;
+        const { quality, maxDim } = config.image;
+        const name = (v) => (v instanceof PDFName ? v.decodeText() : null);
+        // SMask／Mask 是透明度，轉 JPEG 會在邊緣起毛，跳過
+        const masks = new Set();
+        for (const [, obj] of ctx.enumerateIndirectObjects()) {
+            if (!(obj instanceof PDFRawStream)) continue;
+            for (const key of ['SMask', 'Mask']) {
+                const v = obj.dict.get(PDFName.of(key));
+                if (v instanceof PDFRef) masks.add(v);
+            }
+        }
+        for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
+            if (!(obj instanceof PDFRawStream) || masks.has(ref)) continue;
+            const dict = obj.dict;
+            if (name(dict.get(PDFName.of('Subtype'))) !== 'Image') continue;
+            try {
+                const result = await recompressImage(dict, obj.contents, quality, maxDim, ctx);
+                if (!result || result.bytes.length > obj.contents.length * 0.9) continue; // 省不到 10% 就維持原樣
+                dict.set(PDFName.of('Width'), PDFNumber.of(result.width));
+                dict.set(PDFName.of('Height'), PDFNumber.of(result.height));
+                dict.set(PDFName.of('ColorSpace'), PDFName.of('DeviceRGB'));
+                dict.set(PDFName.of('BitsPerComponent'), PDFNumber.of(8));
+                dict.set(PDFName.of('Filter'), PDFName.of('DCTDecode'));
+                dict.delete(PDFName.of('DecodeParms'));
+                ctx.assign(ref, PDFRawStream.of(dict, result.bytes)); // Length 會在存檔時自動更新
+                stats.images++;
+            } catch (e) {
+                console.warn('圖片重壓失敗，保留原圖：', e);
+            }
+        }
+        return stats;
+    }
+
+    // 只處理最常見、能安全還原像素的格式：8-bit 灰階／RGB 的 JPEG 或無 predictor 的 Flate。
+    // ponytail: CMYK、Indexed、16-bit、PNG predictor、JBIG2/CCITT 都跳過（後兩者本來就很小）。
+    async function recompressImage(dict, contents, quality, maxDim, ctx) {
+        const { PDFName, PDFArray, PDFRef, PDFNumber, PDFDict } = PDFLib;
+        const get = (k) => { const v = dict.get(PDFName.of(k)); return v instanceof PDFRef ? ctx.lookup(v) : v; };
+        if (get('ImageMask') || get('Decode') || get('SMaskInData')) return null;
+        if ((get('BitsPerComponent') || {}).asNumber?.() !== 8) return null;
+
+        let filter = get('Filter');
+        if (filter instanceof PDFArray) filter = filter.size() === 1 ? filter.lookup(0) : null;
+        filter = filter instanceof PDFName ? filter.decodeText() : (filter ? null : 'None');
+
+        let cs = get('ColorSpace');
+        let channels = null;
+        if (cs instanceof PDFName) channels = { DeviceRGB: 3, DeviceGray: 1 }[cs.decodeText()] || null;
+        else if (cs instanceof PDFArray && cs.lookup(0) instanceof PDFName && cs.lookup(0).decodeText() === 'ICCBased') {
+            const icc = cs.lookup(1);
+            const n = icc && icc.dict && icc.dict.get(PDFName.of('N'));
+            channels = n instanceof PDFNumber && [1, 3].includes(n.asNumber()) ? n.asNumber() : null;
+        }
+        if (!channels) return null;
+
+        const width = get('Width').asNumber();
+        const height = get('Height').asNumber();
+        const scale = Math.min(1, maxDim / Math.max(width, height));
+        const w = Math.max(1, Math.round(width * scale));
+        const h = Math.max(1, Math.round(height * scale));
+
+        let source;
+        if (filter === 'DCTDecode') {
+            source = new Blob([contents], { type: 'image/jpeg' });
+        } else if (filter === 'FlateDecode' || filter === 'None') {
+            const parms = get('DecodeParms');
+            const predictor = parms instanceof PDFDict && parms.get(PDFName.of('Predictor'));
+            if (predictor && predictor.asNumber() > 1) return null;
+            const raw = filter === 'None' ? contents : new Uint8Array(await new Response(
+                new Blob([contents]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+            if (raw.length < width * height * channels) return null;
+            const rgba = new Uint8ClampedArray(width * height * 4);
+            for (let i = 0, j = 0; i < width * height; i++, j += channels) {
+                rgba[i * 4] = raw[j];
+                rgba[i * 4 + 1] = raw[j + (channels === 3 ? 1 : 0)];
+                rgba[i * 4 + 2] = raw[j + (channels === 3 ? 2 : 0)];
+                rgba[i * 4 + 3] = 255;
+            }
+            source = new ImageData(rgba, width, height);
+        } else {
+            return null;
+        }
+
+        const bitmap = await createImageBitmap(source, { resizeWidth: w, resizeHeight: h, resizeQuality: 'high' });
+        const canvas = document.createElement('canvas'); // 不掛到 DOM，用完即丟
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext('2d').drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+        canvas.width = canvas.height = 0;
+        if (!blob) return null;
+        return { bytes: new Uint8Array(await blob.arrayBuffer()), width: w, height: h };
+    }
+
+    function formatBytes(n) {
+        return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+    }
+
     // 依設定把 MediaBox/CropBox 縮到要保留的範圍。
     // 這只改「頁面框」，不動內容，所以文字、搜尋、書籤連結全部不受影響。
     function applyCropBox(page, item, config) {
@@ -1298,6 +1475,7 @@ window.onload = function() {
                 }
             });
         }
+        await optimizePdf(out, readCompressConfig());
         return out.save();
     }
 
@@ -1818,6 +1996,8 @@ window.onload = function() {
                 enableLayout: !!(document.getElementById('enableLayoutCheckbox') || {}).checked,
                 layoutFit: document.getElementById('layoutFitSelect').value,
                 layoutMargin: document.getElementById('layoutMarginInput').value,
+                enableCompress: !!(document.getElementById('enableCompressCheckbox') || {}).checked,
+                compressLevel: document.getElementById('compressLevelSelect').value,
                 uniformSize: document.getElementById('uniformSizeSelect').value,
                 addMarks: !!(document.getElementById('addMarksCheckbox') || {}).checked,
                 headerFormat: document.getElementById('headerFormat').value,
@@ -1957,6 +2137,12 @@ window.onload = function() {
                 setVal('layoutFitSelect', payload.tocSettings.layoutFit);
                 setVal('layoutMarginInput', payload.tocSettings.layoutMargin);
                 setVal('uniformSizeSelect', payload.tocSettings.uniformSize);
+                const compressBox = document.getElementById('enableCompressCheckbox');
+                if (compressBox) {
+                    compressBox.checked = !!payload.tocSettings.enableCompress;
+                    compressSettingsPanel.style.display = compressBox.checked ? 'block' : 'none';
+                }
+                setVal('compressLevelSelect', payload.tocSettings.compressLevel);
                 setVal('headerFormat', payload.tocSettings.headerFormat);
                 setVal('headerPosition', payload.tocSettings.headerPosition);
                 setVal('footerFormat', payload.tocSettings.footerFormat);
@@ -3770,6 +3956,13 @@ window.onload = function() {
                 return; // 拆檔模式下不再走預覽流程
             }
 
+            const compressConfig = readCompressConfig();
+            let compressStats = null;
+            if (compressConfig) {
+                progress.textContent = '正在壓縮檔案大小...';
+                compressStats = await optimizePdf(newPdf, compressConfig);
+            }
+
             progress.textContent = '正在儲存 PDF...';
             
             let pdfBytes = await newPdf.save();
@@ -3784,7 +3977,10 @@ window.onload = function() {
             document.getElementById('previewFrame').src = currentPreviewUrl;
             previewModal.showModal();
             
-            progress.textContent = '✅ 預覽生成成功！';
+            progress.textContent = '✅ 預覽生成成功！（' + formatBytes(pdfBytes.length) + '）';
+            if (compressStats) {
+                showNotification(`🗜️ 已壓縮：合併 ${compressStats.merged} 個重複資源、移除 ${compressStats.removed} 個無用物件、重壓 ${compressStats.images} 張圖片，檔案 ${formatBytes(pdfBytes.length)}`, 'success');
+            }
             progress.classList.add('success');
             setTimeout(() => progress.classList.remove('active', 'success'), 5000);
 
