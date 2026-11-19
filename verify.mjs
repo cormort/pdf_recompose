@@ -54,7 +54,7 @@ function loadUmd(file, globalName) {
     return lib;
 }
 
-const { PDFDocument, StandardFonts, PDFName, PDFString, PDFHexString, rgb } = loadUmd('./pdf-lib.min.js', 'PDFLib');
+const { PDFDocument, StandardFonts, PDFName, PDFString, PDFHexString, rgb, degrees } = loadUmd('./pdf-lib.min.js', 'PDFLib');
 
 let chromium;
 try {
@@ -898,7 +898,7 @@ check(await page9.evaluate(() => document.getElementById('watermarkSettingsPanel
 await page9.fill('#watermarkText', '機密文件');
 await page9.selectOption('#watermarkLayout', 'center');
 await page9.fill('#watermarkSize', '40');
-await page9.fill('#watermarkOpacity', '0.3');
+await page9.fill('#watermarkOpacity', '30');
 await page9.fill('#watermarkRange', '');
 await page9.click('#generateBtn');
 await page9.waitForFunction(() => /預覽生成成功|生成失敗/.test(document.getElementById('progress').textContent), null, { timeout: 180000 });
@@ -1854,6 +1854,358 @@ const compRendered = await pageC.evaluate(async (data64) => {
 }, compMediumB64);
 check(compRendered[3] === 255 && !(compRendered[0] > 250 && compRendered[1] > 250 && compRendered[2] > 250), '壓縮後圖片仍正常繪出（中央不是空白）', compRendered.join(','));
 check(errorsC.length === 0, '壓縮流程沒有 pageerror／console error', errorsC.slice(0, 2).join(' | '));
+
+// ── 24. 修正回歸驗證（統一縮放、內縮裁切、旋轉頁裁切、標記/浮水印定位、混排旋轉浮水印、含小節書籤、拆檔標記/浮水印、騎馬釘預設、拼版保留旋轉、分節重置與目錄、上傳復原、Grid 檢視、字型按需子集化）──
+const pageR = await browser.newPage();
+const errorsR = [];
+pageR.on('pageerror', e => errorsR.push('PAGEERROR ' + e.message));
+pageR.on('console', m => { if (m.type() === 'error') errorsR.push('CONSOLE ' + m.text().slice(0, 200)); });
+await pageR.goto(BASE + '/index.html', { waitUntil: 'load' });
+await pageR.evaluate(() => new Promise(r => { const q = indexedDB.deleteDatabase('pdf-recompose'); q.onsuccess = q.onerror = q.onblocked = () => r(); }));
+await pageR.reload({ waitUntil: 'load' });
+await pageR.waitForTimeout(300);
+
+const readPreviewB64 = (targetPage) => targetPage.evaluate(async () => {
+    const buf = await (await fetch(document.getElementById('previewFrame').src)).arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return btoa(s);
+});
+const genPreviewR = async () => {
+    await pageR.evaluate(() => { const m = document.getElementById('previewModal'); if (m.open) m.close(); });
+    await pageR.click('#generateBtn');
+    await pageR.waitForFunction(() => /預覽生成成功|生成失敗/.test(document.getElementById('progress').textContent), null, { timeout: 180000 });
+    return readPreviewB64(pageR);
+};
+const resetPageR = async () => {
+    await pageR.evaluate(() => {
+        document.querySelectorAll('dialog[open]').forEach(d => d.close());
+        let g1 = 0;
+        while (document.querySelectorAll('#selectedPages .selected-page-item, #selectedPages .selected-divider-item').length > 0 && g1++ < 100) {
+            removeSelectedPage(0);
+        }
+        let g2 = 0;
+        while (document.querySelectorAll('#fileList li').length > 0 && g2++ < 50) {
+            removeFile(0);
+        }
+        const setChk = (id, v) => {
+            const el = document.getElementById(id);
+            if (el) { el.checked = v; el.dispatchEvent(new Event('change', { bubbles: true })); }
+        };
+        setChk('addTocCheckbox', false);
+        setChk('addBookmarksCheckbox', false);
+        setChk('addMarksCheckbox', false);
+        setChk('addWatermarkCheckbox', false);
+        setChk('enableSplitCheckbox', false);
+        setChk('enableImpositionCheckbox', false);
+        setChk('enableLayoutCheckbox', false);
+        setChk('enableCompressCheckbox', false);
+    });
+    await pageR.waitForTimeout(150);
+};
+const loadAndAddR = async (fixturePath) => {
+    await resetPageR();
+    await pageR.setInputFiles('#fileInput', [fixturePath], { timeout: 20000 });
+    await pageR.waitForFunction(() => /載入完成|累計/.test(document.getElementById('progress').textContent), null, { timeout: 120000 });
+    await pageR.evaluate(() => {
+        const cb = document.getElementById('selectAllSource'); cb.checked = true; toggleSelectAllSource(cb);
+        batchAddToTarget();
+    });
+    await pageR.waitForTimeout(200);
+};
+
+// 24.1 統一頁面尺寸真的執行 cm 縮放（文字從 (500,780) 縮進 A5 範圍，且無無效 /q#0A PDFName）
+const cornerDoc = await PDFDocument.create();
+const cornerFont = await cornerDoc.embedFont(StandardFonts.Helvetica);
+const cornerPage = cornerDoc.addPage([595, 842]);
+cornerPage.drawText('CornerMark', { x: 500, y: 780, size: 16, font: cornerFont });
+const cornerFile = join(await mkdtemp(join(tmpdir(), 'pdfrec-corner-')), 'corner.pdf');
+await writeFile(cornerFile, await cornerDoc.save());
+
+await loadAndAddR(cornerFile);
+await pageR.evaluate(() => {
+    const lay = document.getElementById('enableLayoutCheckbox'); lay.checked = true; lay.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('layoutFitSelect').value = 'original';
+    document.getElementById('uniformSizeSelect').value = 'a5';
+});
+const scaledB64 = await genPreviewR();
+const scaledRawText = Buffer.from(scaledB64, 'base64').toString('latin1');
+check(!/\/q#0A/.test(scaledRawText), '統一尺寸不再寫入無效的 /q#0A PDFName');
+const scaledItems = await pageR.evaluate(async (b64) => {
+    const bin = atob(b64); const data = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+    const doc = await window.pdfjsLib.getDocument({ data }).promise;
+    const p = await doc.getPage(1);
+    const vp = p.getViewport({ scale: 1 });
+    const tc = await p.getTextContent();
+    await doc.destroy();
+    return { w: vp.width, h: vp.height, items: tc.items.map(it => ({ s: it.str, x: it.transform[4], y: it.transform[5] })) };
+}, scaledB64);
+const cornerHit = scaledItems.items.find(it => /CornerMark/.test(it.s));
+check(!!cornerHit && cornerHit.x > 300 && cornerHit.x < 420 && cornerHit.y > 500 && cornerHit.y < 595,
+    '統一成 A5 後角落文字確實等比縮放進 A5 範圍內', JSON.stringify({ size: [scaledItems.w, scaledItems.h], cornerHit }));
+
+// 24.2 四邊平均內縮（inset）：A4 內縮 50pt 變成 [495, 742]
+await loadAndAddR(cornerFile);
+await pageR.evaluate(() => {
+    const lay = document.getElementById('enableLayoutCheckbox'); lay.checked = true; lay.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('layoutFitSelect').value = 'inset';
+    document.getElementById('layoutMarginInput').value = '50';
+    document.getElementById('uniformSizeSelect').value = 'original';
+});
+const insetCropB64 = await genPreviewR();
+const insetCropDoc = await PDFDocument.load(Buffer.from(insetCropB64, 'base64'));
+const insetSz = insetCropDoc.getPages()[0].getSize();
+check(Math.round(insetSz.width) === 495 && Math.round(insetSz.height) === 742,
+    '四邊平均內縮 50pt 生效（595x842 -> 495x742）', JSON.stringify(insetSz));
+
+// 24.3 有原始 /Rotate 90 的頁面也可正確裁白邊
+const rotDoc = await PDFDocument.create();
+const rotFont = await rotDoc.embedFont(StandardFonts.Helvetica);
+const rotP = rotDoc.addPage([595, 842]);
+rotP.setRotation(degrees(90));
+rotP.drawText('Rot90Center', { x: 250, y: 400, size: 18, font: rotFont });
+const rotFile = join(await mkdtemp(join(tmpdir(), 'pdfrec-rot-')), 'rot90.pdf');
+await writeFile(rotFile, await rotDoc.save());
+
+await loadAndAddR(rotFile);
+await pageR.evaluate(() => {
+    const lay = document.getElementById('enableLayoutCheckbox'); lay.checked = true; lay.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('layoutFitSelect').value = 'content';
+    document.getElementById('layoutMarginInput').value = '20';
+    document.getElementById('uniformSizeSelect').value = 'original';
+});
+const rotCropB64 = await genPreviewR();
+const rotCropDoc = await PDFDocument.load(Buffer.from(rotCropB64, 'base64'));
+const rotCropSz = rotCropDoc.getPages()[0].getSize();
+const rotCropTexts = await readPageTexts(pageR, rotCropB64);
+check(rotCropSz.width < 300 && rotCropSz.height < 300 && rotCropTexts[0].some(t => /Rot90Center/.test(t)),
+    '原始 /Rotate 90 頁面裁白邊生效且內容仍在框內', JSON.stringify({ rotCropSz, rotCropTexts }));
+
+// 24.4 裁白邊（不統一尺寸）＋頁面標記＋浮水印：座標全部落在裁切框內（沒有掉出頁面外）
+await loadAndAddR(fixtureInset);
+await pageR.evaluate(() => {
+    const lay = document.getElementById('enableLayoutCheckbox'); lay.checked = true; lay.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('layoutFitSelect').value = 'content';
+    document.getElementById('layoutMarginInput').value = '40';
+    document.getElementById('uniformSizeSelect').value = 'original';
+    const mk = document.getElementById('addMarksCheckbox'); mk.checked = true; mk.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('headerFormat').value = '';
+    document.getElementById('footerFormat').value = '';
+    document.getElementById('pageNumberFormat').value = 'MK{n}';
+    document.getElementById('pageNumberMargin').value = '10';
+    const wm = document.getElementById('addWatermarkCheckbox'); wm.checked = true; wm.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('watermarkText').value = 'WM';
+    document.getElementById('watermarkLayout').value = 'center';
+    document.getElementById('watermarkSize').value = '14';
+    document.getElementById('watermarkAngle').value = '0';
+});
+const croppedMarksB64 = await genPreviewR();
+const croppedMarksPos = await pageR.evaluate(async (b64) => {
+    const bin = atob(b64); const data = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+    const doc = await window.pdfjsLib.getDocument({ data }).promise;
+    const p = await doc.getPage(1);
+    const vp = p.getViewport({ scale: 1 });
+    const tc = await p.getTextContent();
+    await doc.destroy();
+    const items = tc.items.map(it => {
+        const pt = window.pdfjsLib.Util.transform(vp.transform, it.transform);
+        return { s: it.str, vx: pt[4], vy: pt[5] };
+    });
+    return { w: vp.width, h: vp.height, mk: items.find(i => /MK1/.test(i.s)), wm: items.find(i => /WM/.test(i.s)) };
+}, croppedMarksB64);
+check(!!croppedMarksPos.mk && croppedMarksPos.mk.vx >= 0 && croppedMarksPos.mk.vx <= croppedMarksPos.w &&
+      croppedMarksPos.mk.vy >= 0 && croppedMarksPos.mk.vy <= croppedMarksPos.h &&
+      !!croppedMarksPos.wm && croppedMarksPos.wm.vx >= 0 && croppedMarksPos.wm.vx <= croppedMarksPos.w &&
+      croppedMarksPos.wm.vy >= 0 && croppedMarksPos.wm.vy <= croppedMarksPos.h,
+    '裁白邊後的頁面標記與浮水印都在可視頁面範圍內', JSON.stringify(croppedMarksPos));
+
+// 24.5 中英混排旋轉浮水印（機密 DRAFT @ 45°）兩段在同一斜線上，不分裂成階梯
+await loadAndAddR(fixtureA);
+await pageR.evaluate(() => {
+    const wm = document.getElementById('addWatermarkCheckbox'); wm.checked = true; wm.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('watermarkText').value = '機密 DRAFT';
+    document.getElementById('watermarkLayout').value = 'center';
+    document.getElementById('watermarkAngle').value = '45';
+    document.getElementById('watermarkSize').value = '30';
+});
+const mixedWmB64 = await genPreviewR();
+const mixedWmLine = await pageR.evaluate(async (b64) => {
+    const bin = atob(b64); const data = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+    const doc = await window.pdfjsLib.getDocument({ data }).promise;
+    const tc = await (await doc.getPage(1)).getTextContent();
+    await doc.destroy();
+    const cjk = tc.items.find(it => /機/.test(it.str));
+    const asc = tc.items.find(it => /DRAFT/.test(it.str));
+    if (!cjk || !asc) return null;
+    const dx = asc.transform[4] - cjk.transform[4];
+    const dy = asc.transform[5] - cjk.transform[5];
+    // 沿 45 度方向的法線偏移 |dy - dx| / sqrt(2) 應接近 0
+    return { dx, dy, perp: Math.abs(dy - dx) / Math.SQRT2 };
+}, mixedWmB64);
+check(!!mixedWmLine && mixedWmLine.dx > 5 && mixedWmLine.dy > 5 && mixedWmLine.perp < 5,
+    '中英混排 45 度浮水印兩段位在同一條斜線上', JSON.stringify(mixedWmLine));
+
+// 24.6 含小節分隔線時寫入書籤不拋錯，且小節書籤指向該節第一頁
+await loadAndAddR(fixtureA);
+await pageR.evaluate(() => { addSectionDivider(); });
+await pageR.waitForSelector('#askDialog[open]', { timeout: 5000 });
+await pageR.fill('#askDialogInput', '第一大節');
+await pageR.click('#askDialogOk');
+await pageR.waitForTimeout(200);
+await pageR.evaluate(() => {
+    window.moveLastItemTo(0);
+    const bm = document.getElementById('addBookmarksCheckbox'); bm.checked = true;
+});
+const secBmB64 = await genPreviewR();
+const secBmOutline = await readOutline(pageR, secBmB64);
+check(secBmOutline.length >= 4 && secBmOutline[0].title === '第一大節' && secBmOutline[0].pageIndex === 0 && secBmOutline[1].depth === 1,
+    '含小節時可正常寫入書籤大綱，且小節指向該節第一頁', JSON.stringify(secBmOutline));
+
+// 24.7 依小節拆檔＋頁面標記＋浮水印（每份獨立嵌入字型、不互相污染且都能抽到文字）
+await loadAndAddR(fixtureMark4);
+for (const [title, idx] of [['甲卷', 0], ['乙卷', 3]]) {
+    await pageR.evaluate(() => { addSectionDivider(); });
+    await pageR.waitForSelector('#askDialog[open]', { timeout: 5000 });
+    await pageR.fill('#askDialogInput', title);
+    await pageR.click('#askDialogOk');
+    await pageR.waitForTimeout(150);
+    await pageR.evaluate((i) => window.moveLastItemTo(i), idx);
+}
+await pageR.evaluate(() => {
+    const sp = document.getElementById('enableSplitCheckbox'); sp.checked = true; sp.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('splitNameFormat').value = '{title}';
+    const mk = document.getElementById('addMarksCheckbox'); mk.checked = true; mk.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('pageNumberFormat').value = '第{n}頁';
+    const wm = document.getElementById('addWatermarkCheckbox'); wm.checked = true; wm.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('watermarkText').value = '內部文件';
+});
+await Promise.all([
+    pageR.waitForEvent('download', { timeout: 120000 }).catch(() => null),
+    pageR.click('#generateBtn'),
+]);
+await pageR.waitForFunction(() => /已產生 \d+ 個檔案/.test(document.getElementById('notification').textContent), null, { timeout: 120000 });
+const splitWmZip = unzipStore(Buffer.from(await pageR.evaluate(() => window.getLastExportZip()), 'base64'));
+const splitWmChecks = [];
+for (const f of splitWmZip) {
+    const t = await readPageTexts(pageR, f.data.toString('base64'));
+    const flat = t.map(p => p.join('').replace(/\s+/g, ''));
+    splitWmChecks.push({ name: f.name, hasMark: flat.every((s, idx) => s.includes(`第${idx + 1}頁`)), hasWm: flat.every(s => s.includes('內部文件')) });
+}
+check(splitWmZip.length === 2 && splitWmChecks.every(c => c.hasMark && c.hasWm),
+    '拆檔搭配中文頁碼與浮水印皆可正常嵌入與抽取', JSON.stringify(splitWmChecks));
+
+// 24.8 僅勾選「騎馬釘」（每張頁數仍為預設 1）仍應執行騎馬釘拼版，且自動轉橫式
+await loadAndAddR(fixtureMark4);
+await pageR.evaluate(() => {
+    const imp = document.getElementById('enableImpositionCheckbox'); imp.checked = true; imp.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('impositionNUpSelect').value = '1';
+    document.getElementById('impositionSheetSizeSelect').value = 'original';
+    const sd = document.getElementById('impositionSaddleCheckbox'); sd.checked = true; sd.dispatchEvent(new Event('change', { bubbles: true }));
+});
+const saddleDefaultB64 = await genPreviewR();
+const saddleDefaultCells = await readCellsByGrid(pageR, saddleDefaultB64, 2, 1);
+check(saddleDefaultCells.length === 2 &&
+      saddleDefaultCells[0].size[0] > saddleDefaultCells[0].size[1] &&
+      JSON.stringify(saddleDefaultCells.map(p => p.cells.map(c => c.join('')).join('|'))) === JSON.stringify(['P4|P1', 'P2|P3']),
+    '僅勾選騎馬釘（未改下拉選單）仍可拼版且自動橫向', JSON.stringify(saddleDefaultCells));
+
+// 24.9 拼版保留頁面旋轉角度（P1 右轉 90 度後做 2-up）
+await loadAndAddR(fixtureMark4);
+await pageR.evaluate(() => {
+    toggleTargetCheck(0);
+    batchRotateTarget(90);
+    const imp = document.getElementById('enableImpositionCheckbox'); imp.checked = true; imp.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('impositionNUpSelect').value = '2';
+    document.getElementById('impositionSaddleCheckbox').checked = false;
+});
+const rotImpB64 = await genPreviewR();
+const rotImpTextAngle = await pageR.evaluate(async (b64) => {
+    const bin = atob(b64); const data = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+    const doc = await window.pdfjsLib.getDocument({ data }).promise;
+    const tc = await (await doc.getPage(1)).getTextContent();
+    await doc.destroy();
+    const p1 = tc.items.find(it => /P1/.test(it.str));
+    const p2 = tc.items.find(it => /P2/.test(it.str));
+    return { p1T: p1 && p1.transform.slice(0, 4), p2T: p2 && p2.transform.slice(0, 4) };
+}, rotImpB64);
+check(!!rotImpTextAngle.p1T && Math.abs(rotImpTextAngle.p1T[1]) > Math.abs(rotImpTextAngle.p1T[0]) &&
+      !!rotImpTextAngle.p2T && Math.abs(rotImpTextAngle.p2T[0]) > Math.abs(rotImpTextAngle.p2T[1]),
+    '拼版保留各頁獨立旋轉角度', JSON.stringify(rotImpTextAngle));
+
+// 24.10 分節編號換節自動重設為預設阿拉伯數字 + 目錄印出分節編號
+await loadAndAddR(fixtureA); // 3 頁
+for (const [title, idx] of [['前言', 0], ['正文', 2], ['附錄', 4]]) {
+    await pageR.evaluate(() => { addSectionDivider(); });
+    await pageR.waitForSelector('#askDialog[open]', { timeout: 5000 });
+    await pageR.fill('#askDialogInput', title);
+    await pageR.click('#askDialogOk');
+    await pageR.waitForTimeout(150);
+    await pageR.evaluate((i) => window.moveLastItemTo(i), idx);
+}
+await pageR.evaluate(() => { openTocEditor(); });
+await pageR.waitForSelector('#tocModal[open]', { timeout: 5000 });
+const sec3Lines = (await pageR.inputValue('#tocTextarea')).split('\n');
+await pageR.fill('#tocTextarea', sec3Lines.map((l, i) => i === 0 ? `[roman-lower] ${l}` : l).join('\n'));
+await pageR.click('button:has-text("儲存變更")');
+await pageR.waitForTimeout(200);
+const labelsAfter3Sec = await pageR.evaluate(() => window.getPageLabels());
+check(JSON.stringify(labelsAfter3Sec) === JSON.stringify(['i', '1', '1']),
+    '換到下一個小節時編號方案自動重設為預設數字', JSON.stringify(labelsAfter3Sec));
+await pageR.evaluate(() => {
+    const toc = document.getElementById('addTocCheckbox'); toc.checked = true; toc.dispatchEvent(new Event('change', { bubbles: true }));
+});
+const secTocB64 = await genPreviewR();
+const secTocText = (await readPageTexts(pageR, secTocB64))[0].join(' ');
+check(/\bi\b/.test(secTocText), '目錄頁碼與分節編號（i）一致', secTocText);
+
+// 24.11 右側縮圖模式真的套用 CSS Grid（小／中／大／超大按鈕有效）
+await pageR.evaluate(() => { const m = document.getElementById('previewModal'); if (m.open) m.close(); });
+await pageR.click('#targetGridViewBtn');
+await pageR.click('#target-size-toggle button[data-size="large"]');
+const targetGridStyle = await pageR.evaluate(() => {
+    const el = document.getElementById('selectedPages');
+    return { display: getComputedStyle(el).display, hasLarge: document.getElementById('targetPanel').classList.contains('size-large') };
+});
+check(targetGridStyle.display === 'grid' && targetGridStyle.hasLarge,
+    '右側縮圖模式正確啟用 CSS Grid 且縮圖尺寸切換生效', JSON.stringify(targetGridStyle));
+
+// 24.12 載入檔案後可透過復原（Ctrl+Z / Undo）移除載入的檔案
+await pageR.evaluate(() => window.clearSession());
+await pageR.reload({ waitUntil: 'load' });
+await pageR.evaluate(() => window.sessionRestoreDone);
+await pageR.setInputFiles('#fileInput', [fixtureA], { timeout: 20000 });
+await pageR.waitForFunction(() => /載入完成|累計/.test(document.getElementById('progress').textContent), null, { timeout: 120000 });
+await pageR.evaluate(() => {
+    const cb = document.getElementById('selectAllSource'); cb.checked = true; toggleSelectAllSource(cb);
+    batchAddToTarget();
+});
+await pageR.waitForTimeout(200);
+// 做了：載入檔案 (1) + 加入右側 (2)，按兩次 undo 應還原到未載入任何檔案
+await pageR.click('#undoBtn');
+await pageR.click('#undoBtn');
+await pageR.waitForTimeout(200);
+const filesAfterUndo = await pageR.evaluate(() => document.querySelectorAll('#fileList li').length);
+check(filesAfterUndo === 0, '上傳檔案後按復原可把載入的檔案退回', `fileList=${filesAfterUndo}`);
+
+// 24.13 中文字型按需載入與子集化：純合併不肥大（< 50KB）、含中文目錄子集化精簡（< 200KB）
+await loadAndAddR(fixtureA);
+const plainSmallB64 = await genPreviewR();
+const plainSmallBytes = Buffer.from(plainSmallB64, 'base64').length;
+await pageR.evaluate(() => {
+    const toc = document.getElementById('addTocCheckbox'); toc.checked = true; toc.dispatchEvent(new Event('change', { bubbles: true }));
+});
+const tocSubB64 = await genPreviewR();
+const tocSubBytes = Buffer.from(tocSubB64, 'base64').length;
+const tocSubText = (await readPageTexts(pageR, tocSubB64))[0].join('');
+check(plainSmallBytes < 50_000, '純合併不需中文字型時輸出精簡（< 50KB）', `${plainSmallBytes} bytes`);
+check(tocSubBytes < 200_000 && /目錄/.test(tocSubText), '啟用中文目錄時字型已子集化（< 200KB）且中文可正常抽取', `${tocSubBytes} bytes`);
+
+check(errorsR.length === 0, '修正回歸測試全程無 pageerror／console error', errorsR.slice(0, 3).join(' | '));
 
 await browser.close();
 server.close();

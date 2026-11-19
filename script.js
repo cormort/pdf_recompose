@@ -1,7 +1,7 @@
 // ==========================================================
-// ===   主程式進入點 (window.onload)
+// ===   主程式進入點 (DOMContentLoaded)
 // ==========================================================
-window.onload = function() {
+document.addEventListener('DOMContentLoaded', function() {
 
     // ------------------------------------------------------
     // 0. 全域錯誤防護
@@ -38,16 +38,25 @@ window.onload = function() {
     let lastSourceClickGlobalIndex = null; // (Shift多選) 上次點擊的全域索引
     let clearFilesConfirmMode = false;    // 清除檔案確認鎖
     let clearSelectedConfirmMode = false; // 清除已選確認鎖
+    let clearFilesTimer = null;
+    let clearSelectedTimer = null;
+    let notificationTimer = null;
+    let progressTimer = null;
     let isLoadingFiles = false;           // 載入中鎖：避免連續拖入造成 pdfFiles 疊加與進度錯亂
+    let isGenerating = false;             // 生成鎖：防止連續點擊重複生成與 showModal 衝突
     let pendingFileQueue = [];            // 載入中抵達的檔案先排隊，載完再處理（不丟棄）
 
     // 縮圖延遲渲染：頁面很多時只先建立骨架，捲到可見範圍才放 <img>
     let sourceObserver = null;            // IntersectionObserver
     let sourceRenderToken = 0;            // 每次重繪 +1，用來讓舊的 observer 失效
 
-    // 來源 PDF 的書籤大綱：檔名 -> { pageIndex: {title, level} }
-    // 載入時就抽出來（pdf.js 文件之後會 destroy），用來預填目錄與寫入成品書籤。
-    let sourceOutlines = new Map();
+    // 中文字型快取（按需載入、子集化嵌入）
+    let cachedCjkFontBytes = null;
+    let warnedCjkUnavailable = false;
+    // File 位元組快取（避免每次防抖存檔重複讀取同一份檔）
+    const fileBytesCache = new WeakMap();
+    // askDialog 序列化佇列，避免並發呼叫卡死或蓋掉彼此的回呼
+    let dialogChain = Promise.resolve();
 
     // --- 復原／重做 ---
     // 快照只複製「會被改到的結構」（頁面屬性、selectedPages），縮圖 data URL 只共用參考，
@@ -180,7 +189,7 @@ window.onload = function() {
         let inherited = null;
         for (const item of selectedPages) {
             if (!item) continue;
-            if (item.type === 'divider') { section++; continue; }
+            if (item.type === 'divider') { section++; inherited = null; continue; }
             if (item.scheme) inherited = item.scheme;
             entries.push({ restartKey: `s${section}`, scheme: inherited });
         }
@@ -263,6 +272,10 @@ window.onload = function() {
     // 拖曳期間只有「確定是檔案」才顯示高亮，拖曳文字/連結不會誤亮
     const dragHasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
 
+    uploadArea.addEventListener('click', (e) => {
+        if (e.target === fileInput) return;
+        fileInput.click();
+    });
     uploadArea.addEventListener('dragover', (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -304,8 +317,9 @@ window.onload = function() {
         finalPdfBytes = null;
     });
 
-    // 復原／重做的鍵盤捷徑（在輸入框裡不要攔，否則會蓋掉打字undo）
+    // 復原／重做的鍵盤捷徑（在輸入框或對話框開啟時不要攔）
     window.addEventListener('keydown', (e) => {
+        if (document.querySelector('dialog[open]')) return;
         const target = e.target;
         const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
         if (typing) return;
@@ -357,10 +371,21 @@ window.onload = function() {
 
     // 拼版設定面板切換
     const enableImpositionCheckbox = document.getElementById('enableImpositionCheckbox');
+    const impositionSaddleCheckbox = document.getElementById('impositionSaddleCheckbox');
+    const impositionNUpSelect = document.getElementById('impositionNUpSelect');
+    const syncSaddleNUpDisabled = () => {
+        if (impositionNUpSelect && impositionSaddleCheckbox) {
+            impositionNUpSelect.disabled = !!impositionSaddleCheckbox.checked;
+        }
+    };
     if (enableImpositionCheckbox && impositionSettingsPanel) {
         enableImpositionCheckbox.addEventListener('change', function() {
             impositionSettingsPanel.style.display = this.checked ? 'block' : 'none';
         });
+    }
+    if (impositionSaddleCheckbox) {
+        impositionSaddleCheckbox.addEventListener('change', syncSaddleNUpDisabled);
+        syncSaddleNUpDisabled();
     }
 
     // 版面設定面板切換
@@ -376,6 +401,14 @@ window.onload = function() {
     document.getElementById('enableCompressCheckbox').addEventListener('change', function() {
         compressSettingsPanel.style.display = this.checked ? 'block' : 'none';
     });
+
+    // 側邊欄輸出設定異動時自動排程保存工作階段
+    const sidebarActionsEl = document.getElementById('sidebarActions');
+    if (sidebarActionsEl) {
+        sidebarActionsEl.addEventListener('change', () => {
+            if (pdfFiles.length > 0) scheduleSessionSave();
+        });
+    }
 
     // 浮水印設定面板切換
     const addWatermarkCheckbox = document.getElementById('addWatermarkCheckbox');
@@ -432,28 +465,45 @@ window.onload = function() {
     // === 邏輯區塊：工具與通用函式 (Utilities)
     // ======================================================
 
-    // 通用 <dialog> 輔助：取代會凍結頁面的 prompt()/confirm()
+    // 通用 <dialog> 輔助：取代會凍結頁面的 prompt()/confirm()，以佇列序列化避免並發互相覆蓋
     function askDialog(title, { input = false, defaultValue = '' } = {}) {
-        const dlg = document.getElementById('askDialog');
-        const inputEl = document.getElementById('askDialogInput');
-        document.getElementById('askDialogTitle').textContent = title;
-        inputEl.style.display = input ? '' : 'none';
-        inputEl.value = defaultValue;
-        return new Promise(resolve => {
-            const done = (result) => {
-                dlg.close();
-                document.getElementById('askDialogOk').onclick = null;
-                document.getElementById('askDialogCancel').onclick = null;
+        const run = () => new Promise(resolve => {
+            const dlg = document.getElementById('askDialog');
+            const inputEl = document.getElementById('askDialogInput');
+            const okBtn = document.getElementById('askDialogOk');
+            const cancelBtn = document.getElementById('askDialogCancel');
+            document.getElementById('askDialogTitle').textContent = title;
+            inputEl.style.display = input ? '' : 'none';
+            inputEl.value = defaultValue;
+            let settled = false;
+            const cleanup = () => {
+                okBtn.onclick = null;
+                cancelBtn.onclick = null;
+                inputEl.onkeydown = null;
                 dlg.oncancel = null;
+                dlg.onclose = null;
+            };
+            const done = (result) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                if (dlg.open) dlg.close();
                 resolve(result);
             };
-            document.getElementById('askDialogOk').onclick = () => done(input ? inputEl.value : true);
-            document.getElementById('askDialogCancel').onclick = () => done(null);
+            okBtn.onclick = () => done(input ? inputEl.value : true);
+            cancelBtn.onclick = () => done(null);
+            inputEl.onkeydown = (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); done(input ? inputEl.value : true); }
+            };
             dlg.oncancel = (e) => { e.preventDefault(); done(null); };
-            // 已經開著就不要再 showModal()：會丟 InvalidStateError，呼叫端的 Promise 永遠不會 resolve。
+            // 外部程式強制關閉 dialog 時（例如測試腳本），仍須 resolve 以避免佇列卡死
+            dlg.onclose = () => done(null);
             if (!dlg.open) dlg.showModal();
             if (input) inputEl.select();
         });
+        const next = dialogChain.then(run, run);
+        dialogChain = next.catch(() => {});
+        return next;
     }
     const askText = (title, defaultValue = '') => askDialog(title, { input: true, defaultValue });
     const askConfirm = (title) => askDialog(title);
@@ -465,23 +515,59 @@ window.onload = function() {
 
     function showNotification(message, type = 'error') {
         if (!notification) return;
+        if (notificationTimer) { clearTimeout(notificationTimer); notificationTimer = null; }
         notification.textContent = message;
-        notification.className = type; 
+        notification.className = type;
         notification.classList.add('show');
-        setTimeout(() => { notification.classList.remove('show'); }, 3000);
+        notificationTimer = setTimeout(() => {
+            notificationTimer = null;
+            notification.classList.remove('show');
+        }, 3000);
+    }
+
+    function setProgress(message, state = null, autoHideMs = 0) {
+        if (!progress) return;
+        if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
+        progress.textContent = message;
+        progress.classList.remove('success', 'error');
+        progress.classList.add('active');
+        if (state === 'success' || state === 'error') progress.classList.add(state);
+        if (autoHideMs > 0) {
+            progressTimer = setTimeout(() => {
+                progressTimer = null;
+                progress.classList.remove('active', 'success', 'error');
+            }, autoHideMs);
+        }
     }
 
     function updateSelectedCountInfo() {
         let count = 0;
-        pdfFiles.forEach(f => f.pages.forEach(p => { if(p.isChecked) count++; }));
+        let total = 0;
+        pdfFiles.forEach(f => {
+            if (!f) return;
+            f.pages.forEach(p => {
+                total++;
+                if (p.isChecked) count++;
+            });
+        });
         const info = document.getElementById('selectedCountInfo');
-        if(info) info.textContent = `(已選 ${count} 頁)`;
+        if (info) info.textContent = `(已選 ${count} 頁)`;
+        const selectAllSource = document.getElementById('selectAllSource');
+        if (selectAllSource) selectAllSource.checked = total > 0 && count === total;
     }
 
     function updateTargetSelectedInfo() {
-        const count = selectedPages.filter(p => p.isChecked).length;
+        let count = 0;
+        let total = 0;
+        selectedPages.forEach(p => {
+            if (!p || p.type === 'divider') return;
+            total++;
+            if (p.isChecked) count++;
+        });
         const el = document.getElementById('targetSelectedCountInfo');
-        if(el) el.textContent = `(${count})`;
+        if (el) el.textContent = `(${count})`;
+        const selectAllTarget = document.getElementById('selectAllTarget');
+        if (selectAllTarget) selectAllTarget.checked = total > 0 && count === total;
     }
 
     // --- DOM 局部更新輔助（取代整面板重建，大量頁面時避免閃爍與卡頓） ---
@@ -632,11 +718,10 @@ window.onload = function() {
             // 載入中又丟檔案：排隊等這批跑完再處理。
             // （不能直接丟掉——使用者連續拖曳兩批、或程式化連續觸發時，第二批會憑空消失。）
             pendingFileQueue.push(...files);
-            progress.textContent = `⏳ 正在載入中...（另有 ${pendingFileQueue.length} 個檔案排隊中）`;
+            setProgress(`⏳ 正在載入中...（另有 ${pendingFileQueue.length} 個檔案排隊中）`);
             return;
         }
         isLoadingFiles = true;
-        const loadedBefore = pdfFiles.length;
         const fileInputEl = document.getElementById('fileInput');
         const generateBtn = document.getElementById('generateBtn');
         if (fileInputEl) fileInputEl.disabled = true;
@@ -647,19 +732,18 @@ window.onload = function() {
             showNotification(`⚠️ ${oversized.length} 個檔案超過 ${Math.round(MAX_FILE_BYTES / 1024 / 1024)}MB，載入可能會很久`, 'info');
         }
 
-        progress.textContent = `⏳ 正在載入 ${files.length} 個檔案...`;
-        progress.classList.remove('success', 'error');
-        progress.classList.add('active');
+        setProgress(`⏳ 正在載入 ${files.length} 個檔案...`);
 
         let loadedCount = 0;
+        const loadedFiles = [];
         const failedFiles = [];
         for (const [fileIdx, file] of files.entries()) {
             const fileData = { name: file.name, file: file, pages: [] };
             try {
-                progress.textContent = `⏳ 正在載入檔案 ${fileIdx + 1}/${files.length}...`;
+                setProgress(`⏳ 正在載入檔案 ${fileIdx + 1}/${files.length}...`);
                 const arrayBuffer = await file.arrayBuffer();
-                const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-                progress.textContent = `⏳ 正在載入「${file.name}」(${pdf.numPages} 頁)...`;
+                const pdf = await pdfjsLib.getDocument({ data: arrayBuffer, isEvalSupported: false }).promise;
+                setProgress(`⏳ 正在載入「${file.name}」(${pdf.numPages} 頁)...`);
                 
                 // 並行渲染縮圖（限制同時 4 個 worker，避免大檔案卡死 UI）
                 const CONCURRENCY = 4;
@@ -677,20 +761,20 @@ window.onload = function() {
                             canvas.height = viewport.height;
                             await page.render({ canvasContext: context, viewport: viewport }).promise;
                             const info = await extractPageInfo(page, i);
-                            // 縮圖存成壓縮後的 data URL，並立刻釋放 canvas 的點陣圖。
-                            // 原本是「每個頁面留一張離屏 canvas，再 drawImage 複製一份到 DOM canvas」：
-                            // A4 在 scale 0.5 是 298×421，一張約 0.5MB，200 頁就是 100MB（離屏）＋
-                            // 100MB（DOM）＋右側再一份。實測 200 頁文件光 canvas 點陣圖就約 250MB，
-                            // 500 頁的公文會直接把瀏覽器拖垮。改成 data URL 後同樣 200 頁只佔幾 MB。
-                            // 量內容邊界要在縮圖編碼之前（編碼後就讀不到像素了）。
-                            // viewport 用 scale 1 換算，才能拿回 pt 單位。
+                            // 量內容邊界要在縮圖編碼之前，直接透過 pdf.js 轉回未旋轉頁面座標
                             const viewAt1 = page.getViewport({ scale: 1 });
                             const rawBBox = computeContentBBox(canvas);
-                            const contentBox = rawBBox ? {
-                                minX: rawBBox.minX * 2, minY: rawBBox.minY * 2, // 畫布是 scale 0.5
-                                maxX: (rawBBox.maxX + 1) * 2, maxY: (rawBBox.maxY + 1) * 2,
-                                viewWidth: viewAt1.width, viewHeight: viewAt1.height,
-                            } : null;
+                            let contentBox = null;
+                            if (rawBBox) {
+                                const p1 = viewAt1.convertToPdfPoint(rawBBox.minX * 2, rawBBox.minY * 2);
+                                const p2 = viewAt1.convertToPdfPoint((rawBBox.maxX + 1) * 2, (rawBBox.maxY + 1) * 2);
+                                contentBox = {
+                                    left: Math.min(p1[0], p2[0]),
+                                    right: Math.max(p1[0], p2[0]),
+                                    bottom: Math.min(p1[1], p2[1]),
+                                    top: Math.max(p1[1], p2[1]),
+                                };
+                            }
                             const thumb = toThumbDataUrl(canvas);
                             canvas.width = 0;
                             canvas.height = 0;
@@ -700,7 +784,6 @@ window.onload = function() {
                                 firstLine: info.title,
                                 isChecked: false, 
                                 sourceRotation: 0,
-                                // 內容邊界與原始尺寸，供「裁白邊」與「統一尺寸」使用
                                 contentBox: contentBox,
                             };
                         } catch (pageErr) {
@@ -711,7 +794,8 @@ window.onload = function() {
                                 thumb: null, 
                                 firstLine: `Page ${i}`,
                                 isChecked: false, 
-                                sourceRotation: 0 
+                                sourceRotation: 0,
+                                contentBox: undefined,
                             };
                         }
                         donePages++;
@@ -719,7 +803,7 @@ window.onload = function() {
                         await new Promise(resolve => setTimeout(resolve, 0));
                         // 定期回報進度（避免每頁更新造成抖動）
                         if (donePages % 10 === 0 || donePages === pdf.numPages) {
-                            progress.textContent = `⏳ 正在載入「${file.name}」... ${donePages}/${pdf.numPages} 頁`;
+                            setProgress(`⏳ 正在載入「${file.name}」... ${donePages}/${pdf.numPages} 頁`);
                         }
                     }
                 }
@@ -730,6 +814,7 @@ window.onload = function() {
                 // 縮圖已產生，趁文件還活著把書籤大綱抽出來（等等就要 destroy）
                 fileData.outline = await extractOutline(pdf);
                 const outlineLookup = buildOutlineLookup(fileData.outline);
+                fileData.outlineMap = outlineLookup;
                 fileData.pages.forEach((page, pageIndex) => {
                     const hit = outlineLookup.get(pageIndex);
                     page.sourceTitle = hit ? hit.title : null;
@@ -737,8 +822,7 @@ window.onload = function() {
                 });
 
                 await pdf.destroy(); // 縮圖已產生，釋放 pdf.js worker 記憶體；生成時會用 file 重新讀取
-                if (fileData.outline.length > 0) sourceOutlines.set(fileData.name, outlineLookup);
-                pdfFiles.push(fileData);
+                loadedFiles.push(fileData);
                 loadedCount++;
             } catch (error) {
                 console.error(`處理檔案 "${file.name}" 失敗:`, error);
@@ -747,29 +831,29 @@ window.onload = function() {
             }
         }
         fileInput.value = ''; // 允許再次選取同一個檔案
-        if (pdfFiles.length !== loadedBefore) {
-            applyEdit('載入檔案', () => {}); // 只有真的載入成功才記一步歷史
+        if (loadedFiles.length > 0) {
+            applyEdit('載入檔案', () => {
+                for (const f of loadedFiles) pdfFiles.push(f);
+            }, { renderTarget: false }); // 在快照之後才寫入 pdfFiles，復原才回得去
         } else {
             updateFileList();
             renderSourcePages();
         }
 
         if (loadedCount === 0) {
-            progress.textContent = '❌ 所有檔案載入失敗';
-            progress.classList.add('error');
+            setProgress('❌ 所有檔案載入失敗', 'error', 2000);
         } else {
             // 分批上傳時 loadedCount 只算這一批，累計數量才不會讓人以為前面的檔案掉了
             const total = pdfFiles.length;
-            progress.textContent = files.length === loadedCount && files.length === total
+            const doneMsg = files.length === loadedCount && files.length === total
                 ? `✅ ${loadedCount} 個檔案載入完成！`
                 : `✅ 本次載入 ${loadedCount}/${files.length} 個檔案（累計 ${total} 個）`;
-            progress.classList.add('success');
+            setProgress(doneMsg, 'success', 2000);
         }
-        setTimeout(() => { progress.classList.remove('active', 'success', 'error'); }, 2000);
 
         isLoadingFiles = false;
         if (fileInputEl) fileInputEl.disabled = false;
-        if (generateBtn) generateBtn.disabled = false;
+        if (generateBtn && !isGenerating) generateBtn.disabled = false;
         if (failedFiles.length > 0) {
             showNotification(`⚠️ ${failedFiles.length} 個檔案載入失敗：${failedFiles.join('、')}`, 'error');
         }
@@ -951,6 +1035,49 @@ window.onload = function() {
         return { x: Math.max(0, x), y: Math.max(0, y) };
     }
 
+    // 把「視覺座標」（相對於 CropBox 左下角、已考慮 /Rotate 後的正立畫面）
+    // 轉回未旋轉頁面座標與文字旋轉偏移，讓裁切或旋轉後的標記／浮水印都落在正確位置。
+    function visualToPagePoint(vx, vy, box, rot) {
+        const angle = ((rot % 360) + 360) % 360;
+        const { x: bx, y: by, width: bw, height: bh } = box;
+        switch (angle) {
+            case 90:
+                return { x: bx + bw - vy, y: by + vx, rotOffset: 90 };
+            case 180:
+                return { x: bx + bw - vx, y: by + bh - vy, rotOffset: 180 };
+            case 270:
+                return { x: bx + vy, y: by + bh - vx, rotOffset: 270 };
+            default:
+                return { x: bx + vx, y: by + vy, rotOffset: 0 };
+        }
+    }
+
+    function drawMarksOnPage(page, item, marks, values, fonts) {
+        const box = page.getCropBox();
+        if (!(box.width > 0 && box.height > 0)) return;
+        const rot = ((page.getRotation().angle % 360) + 360) % 360;
+        const visW = (rot === 90 || rot === 270) ? box.height : box.width;
+        const visH = (rot === 90 || rot === 270) ? box.width : box.height;
+        const enc = fonts.cjkFontAvailable ? (t) => String(t) : sanitizeWinAnsi;
+
+        for (const mark of marks) {
+            const label = formatPageNumber(mark.format, values);
+            if (!label) continue;
+            const safeLabel = enc(label);
+            const textWidth = watermarkTextWidth(safeLabel, mark.size, fonts.cjkFont, fonts.asciiFont);
+            const { x: vx, y: vy } = pageNumberPositionXY(mark.position, visW, visH, textWidth, mark.margin);
+            const pt = visualToPagePoint(vx, vy, box, rot);
+            try {
+                drawMixedText(page, label, pt.x, pt.y, mark.size, fonts.cjkFont, fonts.asciiFont, fonts.rgb(0, 0, 0), {
+                    cjkFontAvailable: fonts.cjkFontAvailable,
+                    ...(pt.rotOffset ? { rotate: fonts.degrees(pt.rotOffset) } : {}),
+                });
+            } catch (markError) {
+                console.error(`頁面標記（${mark.key}）繪製失敗：`, markError);
+            }
+        }
+    }
+
     // ------------------------------------------------------
     // 版面：裁掉白邊 / 內縮 / 統一頁面尺寸
     // ------------------------------------------------------
@@ -962,23 +1089,19 @@ window.onload = function() {
         letter: [612, 792],
     };
 
-    // 把「渲染後（含 /Rotate）的內容邊界」換算成未旋轉頁面座標。
-    // 邊界是在渲染後的視圖空間量的，而 MediaBox/CropBox 用的是頁面自己的座標系，
-    // 所以要先反轉 /Rotate 的映射，否則有旋轉的頁面會裁錯位置。
+    // 舊版工作階段相容：把視圖空間邊界換算成未旋轉頁面座標。
     function viewBoxToPageBox(box, rotate, pageWidth, pageHeight) {
         const angle = ((rotate % 360) + 360) % 360;
         const vw = box.viewWidth, vh = box.viewHeight;
         const x0 = box.minX, y0 = box.minY, x1 = box.maxX, y1 = box.maxY;
         switch (angle) {
             case 90:
-                // 視圖為 (x,y) 時，對應未旋轉頁面的 (y, vw-x)
-                return { left: y0, right: y1, bottom: vw - x1, top: vw - x0 };
+                return { left: y0, right: y1, bottom: x0, top: x1 };
             case 180:
                 return { left: vw - x1, right: vw - x0, bottom: y0, top: y1 };
             case 270:
-                return { left: vh - y1, right: vh - y0, bottom: x0, top: x1 };
+                return { left: vh - y1, right: vh - y0, bottom: vw - x1, top: vw - x0 };
             default:
-                // 未旋轉：視圖與頁面同寬高，y 要翻轉（canvas 上方原點、頁面下方原點）
                 return { left: x0, right: x1, bottom: vh - y1, top: vh - y0 };
         }
     }
@@ -1022,6 +1145,31 @@ window.onload = function() {
         return level in COMPRESS_LEVELS ? { level, image: COMPRESS_LEVELS[level] } : null;
     }
 
+    async function hashStreamBytes(bytes) {
+        if (globalThis.crypto && globalThis.crypto.subtle) {
+            const hash = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes));
+            return Array.from(hash, b => b.toString(16).padStart(2, '0')).join('');
+        }
+        // 非 HTTPS／localhost 環境沒有 crypto.subtle 時，使用雙重 FNV-1a + 長度分桶（由呼叫端比對全位元組）
+        let h1 = 0x811c9dc5;
+        let h2 = 0x01000193;
+        for (let i = 0; i < bytes.length; i++) {
+            const b = bytes[i];
+            h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+            h2 = Math.imul(h2 ^ (b + (i & 0xFF)), 0x85ebca6b) >>> 0;
+        }
+        return `fnv:${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+    }
+
+    function bytesEqual(a, b) {
+        if (a === b) return true;
+        if (!a || !b || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (a[i] !== b[i]) return false;
+        }
+        return true;
+    }
+
     async function optimizePdf(doc, config) {
         const stats = { merged: 0, removed: 0, images: 0 };
         if (!config) return stats;
@@ -1046,14 +1194,21 @@ window.onload = function() {
 
         // 1. 合併內容完全相同的 stream（字型檔、圖片、內容流）。
         //    合併後引用它們的 stream 可能也變得相同（例如圖片＋同一個 SMask），所以重複到不再有變化。
+        const hasSubtle = !!(globalThis.crypto && globalThis.crypto.subtle);
         for (let pass = 0; pass < 5; pass++) {
             const seen = new Map();
             const remap = new Map();
             for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
                 if (!(obj instanceof PDFRawStream)) continue;
-                const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', obj.contents));
-                const key = obj.dict.toString() + '|' + Array.from(hash).join(',');
-                if (seen.has(key)) remap.set(ref, seen.get(key)); else seen.set(key, ref);
+                const key = obj.dict.toString() + '|' + await hashStreamBytes(obj.contents);
+                const bucket = seen.get(key);
+                if (!bucket) {
+                    seen.set(key, [{ ref, contents: obj.contents }]);
+                } else {
+                    const match = hasSubtle ? bucket[0] : bucket.find(entry => bytesEqual(entry.contents, obj.contents));
+                    if (match) remap.set(ref, match.ref);
+                    else bucket.push({ ref, contents: obj.contents });
+                }
             }
             if (remap.size === 0) break;
             for (const [, obj] of ctx.enumerateIndirectObjects()) walk(obj, r => remap.get(r));
@@ -1061,7 +1216,41 @@ window.onload = function() {
             stats.merged += remap.size;
         }
 
-        // 2. 丟掉從 Root／Info 走不到的物件（例如拼版後被移除頁面留下的內容）
+        // 2. 重壓圖片（先於孤兒回收，才能一併清掉轉成 DeviceRGB 後不再被引用的 ICC Profile）
+        if (config.image) {
+            const { quality, maxDim } = config.image;
+            const name = (v) => (v instanceof PDFName ? v.decodeText() : null);
+            // SMask／Mask 是透明度，轉 JPEG 會在邊緣起毛，跳過
+            const masks = new Set();
+            for (const [, obj] of ctx.enumerateIndirectObjects()) {
+                if (!(obj instanceof PDFRawStream)) continue;
+                for (const key of ['SMask', 'Mask']) {
+                    const v = obj.dict.get(PDFName.of(key));
+                    if (v instanceof PDFRef) masks.add(v);
+                }
+            }
+            for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
+                if (!(obj instanceof PDFRawStream) || masks.has(ref)) continue;
+                const dict = obj.dict;
+                if (name(dict.get(PDFName.of('Subtype'))) !== 'Image') continue;
+                try {
+                    const result = await recompressImage(dict, obj.contents, quality, maxDim, ctx);
+                    if (!result || result.bytes.length > obj.contents.length * 0.9) continue; // 省不到 10% 就維持原樣
+                    dict.set(PDFName.of('Width'), PDFNumber.of(result.width));
+                    dict.set(PDFName.of('Height'), PDFNumber.of(result.height));
+                    dict.set(PDFName.of('ColorSpace'), PDFName.of('DeviceRGB'));
+                    dict.set(PDFName.of('BitsPerComponent'), PDFNumber.of(8));
+                    dict.set(PDFName.of('Filter'), PDFName.of('DCTDecode'));
+                    dict.delete(PDFName.of('DecodeParms'));
+                    ctx.assign(ref, PDFRawStream.of(dict, result.bytes)); // Length 會在存檔時自動更新
+                    stats.images++;
+                } catch (e) {
+                    console.warn('圖片重壓失敗，保留原圖：', e);
+                }
+            }
+        }
+
+        // 3. 丟掉從 Root／Info 走不到的物件（例如拼版後被移除頁面留下的內容、或重壓後被取代的 ICC Profile）
         const reachable = new Set();
         const mark = (ref) => {
             if (!(ref instanceof PDFRef) || reachable.has(ref)) return;
@@ -1073,39 +1262,6 @@ window.onload = function() {
         for (const [ref] of ctx.enumerateIndirectObjects()) {
             if (!reachable.has(ref)) { ctx.delete(ref); stats.removed++; }
         }
-
-        // 3. 重壓圖片
-        if (!config.image) return stats;
-        const { quality, maxDim } = config.image;
-        const name = (v) => (v instanceof PDFName ? v.decodeText() : null);
-        // SMask／Mask 是透明度，轉 JPEG 會在邊緣起毛，跳過
-        const masks = new Set();
-        for (const [, obj] of ctx.enumerateIndirectObjects()) {
-            if (!(obj instanceof PDFRawStream)) continue;
-            for (const key of ['SMask', 'Mask']) {
-                const v = obj.dict.get(PDFName.of(key));
-                if (v instanceof PDFRef) masks.add(v);
-            }
-        }
-        for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
-            if (!(obj instanceof PDFRawStream) || masks.has(ref)) continue;
-            const dict = obj.dict;
-            if (name(dict.get(PDFName.of('Subtype'))) !== 'Image') continue;
-            try {
-                const result = await recompressImage(dict, obj.contents, quality, maxDim, ctx);
-                if (!result || result.bytes.length > obj.contents.length * 0.9) continue; // 省不到 10% 就維持原樣
-                dict.set(PDFName.of('Width'), PDFNumber.of(result.width));
-                dict.set(PDFName.of('Height'), PDFNumber.of(result.height));
-                dict.set(PDFName.of('ColorSpace'), PDFName.of('DeviceRGB'));
-                dict.set(PDFName.of('BitsPerComponent'), PDFNumber.of(8));
-                dict.set(PDFName.of('Filter'), PDFName.of('DCTDecode'));
-                dict.delete(PDFName.of('DecodeParms'));
-                ctx.assign(ref, PDFRawStream.of(dict, result.bytes)); // Length 會在存檔時自動更新
-                stats.images++;
-            } catch (e) {
-                console.warn('圖片重壓失敗，保留原圖：', e);
-            }
-        }
         return stats;
     }
 
@@ -1114,7 +1270,7 @@ window.onload = function() {
     async function recompressImage(dict, contents, quality, maxDim, ctx) {
         const { PDFName, PDFArray, PDFRef, PDFNumber, PDFDict } = PDFLib;
         const get = (k) => { const v = dict.get(PDFName.of(k)); return v instanceof PDFRef ? ctx.lookup(v) : v; };
-        if (get('ImageMask') || get('Decode') || get('SMaskInData')) return null;
+        if (get('ImageMask') || get('Decode') || get('SMaskInData') || get('Mask')) return null;
         if ((get('BitsPerComponent') || {}).asNumber?.() !== 8) return null;
 
         let filter = get('Filter');
@@ -1178,29 +1334,35 @@ window.onload = function() {
     // 依設定把 MediaBox/CropBox 縮到要保留的範圍。
     // 這只改「頁面框」，不動內容，所以文字、搜尋、書籤連結全部不受影響。
     function applyCropBox(page, item, config) {
-        const { width, height } = page.getSize();
+        const mb = page.getCropBox();
+        const { x: bx, y: by, width, height } = mb;
         if (!(width > 0 && height > 0)) return;
 
-        let box = null;
-        if (config.fit === 'content') {
+        let left, right, bottom, top;
+        if (config.fit === 'inset') {
+            const insetX = Math.min(config.margin, (width - 1) / 2);
+            const insetY = Math.min(config.margin, (height - 1) / 2);
+            left = bx + insetX;
+            right = bx + width - insetX;
+            bottom = by + insetY;
+            top = by + height - insetY;
+        } else if (config.fit === 'content') {
             const cb = item.contentBox;
-            const rotate = page.getRotation().angle;
-            // 邊界是在「加入右側當下」量的；使用者之後若又旋轉這頁，兩者會不一致，
-            // 這種情況直接跳過，避免裁到不該裁的位置。
-            const addedRotation = item.rotation || 0;
-            if (cb && ((rotate - addedRotation) % 360 + 360) % 360 === 0) {
-                box = viewBoxToPageBox(cb, rotate - addedRotation, width, height); // 邊界是在原始 /Rotate 下量的
+            if (!cb) return;
+            let raw;
+            if (cb.left !== undefined) {
+                raw = cb;
+            } else {
+                const origRot = ((page.getRotation().angle - (item.rotation || 0)) % 360 + 360) % 360;
+                raw = viewBoxToPageBox(cb, origRot, width, height);
             }
-        } else if (config.fit === 'inset') {
-            const m = config.margin;
-            box = { left: m, bottom: m, right: width - m, top: height - m };
+            left = Math.max(bx, Math.min(raw.left - config.margin, bx + width - 1));
+            right = Math.max(left + 1, Math.min(raw.right + config.margin, bx + width));
+            bottom = Math.max(by, Math.min(raw.bottom - config.margin, by + height - 1));
+            top = Math.max(bottom + 1, Math.min(raw.top + config.margin, by + height));
+        } else {
+            return;
         }
-        if (!box) return;
-
-        const left = Math.max(0, Math.min(box.left - config.margin, width - 1));
-        const right = Math.max(left + 1, Math.min(box.right + config.margin, width));
-        const bottom = Math.max(0, Math.min(box.bottom - config.margin, height - 1));
-        const top = Math.max(bottom + 1, Math.min(box.top + config.margin, height));
         try {
             page.setMediaBox(left, bottom, right - left, top - bottom);
             page.setCropBox(left, bottom, right - left, top - bottom);
@@ -1209,34 +1371,46 @@ window.onload = function() {
         }
     }
 
-    // 把頁面統一到目標尺寸：改頁面框 + 在內容前面補一個縮放／平移矩陣。
-    //
-    // 為什麼不用 pdf-lib 的 embedPage + drawPage（最直覺的作法）：
-    // 這兩者與 CropBox 會互相干扰。實測結果（同一份內容頁）：
-    //   - embed 後 removePage：XObject 內容被清掉，整頁空白且不報錯。
-    //   - 保留原頁面但同時縮放：文字抽得到、渲染卻沒有墨點（等於空白頁）。
-    //   - 只有「不裁切 + 不縮放」的組合才會正常。
-    // 改用在內容流前面補 `q / cm ... / Q`：文字、向量、圖片全部照舊，
-    // 而且不必重建文件或搬動頁面，原生的頁面結構也保留著。
+    // 把頁面統一到目標尺寸：以 PDFContentStream 包住既有內容流做旋轉＋縮放＋置中，並重設頁面框。
     function scalePageToSize(page, targetSize, concatMatrix, pushGs, popGs) {
         const [tw, th] = targetSize;
-        const box = page.getMediaBox();
+        const box = page.getCropBox();
         if (!(box.width > 0 && box.height > 0)) return;
-        const scale = Math.min(tw / box.width, th / box.height);
-        const offsetX = (tw - box.width * scale) / 2;
-        const offsetY = (th - box.height * scale) / 2;
+        const rot = ((page.getRotation().angle % 360) + 360) % 360;
+        const visW = (rot === 90 || rot === 270) ? box.height : box.width;
+        const visH = (rot === 90 || rot === 270) ? box.width : box.height;
+        const s = Math.min(tw / visW, th / visH);
+        const ox = (tw - visW * s) / 2;
+        const oy = (th - visH * s) / 2;
 
-        // 內容座標的原點在 (box.x, box.y)，要先平移回原點再縮放，最後放到新頁的位置
-        const matrix = concatMatrix(scale, 0, 0, scale, offsetX - box.x * scale, offsetY - box.y * scale);
-        try {
-            page.node.wrapContentStreams(
-                page.doc.context.register(page.doc.context.obj(`q\n${matrix.toString()}`)),
-                page.doc.context.register(page.doc.context.obj(`Q`)),
-            );
-        } catch (wrapError) {
-            console.error('插入縮放矩陣失敗：', wrapError);
-            return;
+        let matrix;
+        switch (rot) {
+            case 90:
+                matrix = concatMatrix(0, -s, s, 0, ox - s * box.y, oy + s * (box.width + box.x));
+                break;
+            case 180:
+                matrix = concatMatrix(-s, 0, 0, -s, ox + s * (box.width + box.x), oy + s * (box.height + box.y));
+                break;
+            case 270:
+                matrix = concatMatrix(0, s, -s, 0, ox + s * (box.height + box.y), oy - s * box.x);
+                break;
+            default:
+                matrix = concatMatrix(s, 0, 0, s, ox - s * box.x, oy - s * box.y);
+                break;
         }
+
+        if (page.node.Contents()) {
+            try {
+                const ctx = page.doc.context;
+                const startStream = PDFLib.PDFContentStream.of(ctx.obj({}), [pushGs(), matrix]);
+                const endStream = PDFLib.PDFContentStream.of(ctx.obj({}), [popGs()]);
+                page.node.wrapContentStreams(ctx.register(startStream), ctx.register(endStream));
+            } catch (wrapError) {
+                console.error('插入縮放矩陣失敗：', wrapError);
+                return;
+            }
+        }
+        page.setRotation(PDFLib.degrees(0));
         page.setMediaBox(0, 0, tw, th);
         page.setCropBox(0, 0, tw, th);
     }
@@ -1411,71 +1585,106 @@ window.onload = function() {
     }
 
     // 拆檔時為「一個小節」產生一份 PDF。只套用直接作用在頁面上的設定
-    // （裁切、統一尺寸、頁碼／頁首／頁尾），不含目錄頁與書籤大綱 ——
+    // （裁切、統一尺寸、頁碼／頁首／頁尾、浮水印、壓縮），不含目錄頁與書籤大綱 ——
     // 那些是「整份文件」層級的東西，逐檔重複產生反而奇怪。
     async function buildSplitPdf(sectionItems, deps) {
-        const { PDFDocument, rgb, StandardFonts, degrees } = PDFLib;
-        const { layoutConfig, marksConfig, splitIndex, splitTotal, dateText, customFont, asciiFont, cjkFont, cjkFontAvailable } = deps;
+        const { PDFDocument, rgb, degrees } = PDFLib;
+        const { layoutConfig, marksConfig, wmConfig, wmRangeSpec, compressConfig, splitIndex, splitTotal, dateText, pdfLibDocCache } = deps;
         const out = await PDFDocument.create();
-        const cache = new Map();
         const entries = [];
+        let currentScheme = null;
 
         for (const item of sectionItems) {
+            if (item.scheme) currentScheme = item.scheme;
             if (item.type === 'blank') {
                 const prev = entries[entries.length - 1];
-                entries.push({ item, page: addBlankPdfPage(out, prev && prev.page, item.rotation) });
+                entries.push({ item, page: addBlankPdfPage(out, prev && prev.page, item.rotation), restartKey: 's', scheme: currentScheme });
                 continue;
             }
             const sourceFile = pdfFiles[item.fileIndex];
             if (!sourceFile || !sourceFile.file || !item.pageNum) continue;
             try {
-                let sourcePdf = cache.get(item.fileIndex);
+                let sourcePdf = pdfLibDocCache.get(item.fileIndex);
                 if (!sourcePdf) {
                     sourcePdf = await PDFDocument.load(await sourceFile.file.arrayBuffer(), {
                         ignoreEncryption: true, updateMetadata: false, throwOnInvalidObject: false,
                     });
-                    cache.set(item.fileIndex, sourcePdf);
+                    pdfLibDocCache.set(item.fileIndex, sourcePdf);
                 }
                 if (item.pageNum < 1 || item.pageNum > sourcePdf.getPageCount()) continue;
                 const [copied] = await out.copyPages(sourcePdf, [item.pageNum - 1]);
                 const page = out.addPage(copied);
-                page.setRotation(degrees((copied.getRotation().angle + (item.rotation || 0)) % 360));
+                page.setRotation(degrees(((copied.getRotation().angle + (item.rotation || 0)) % 360 + 360) % 360));
                 if (layoutConfig.fit !== 'original') applyCropBox(page, item, layoutConfig);
                 if (layoutConfig.targetSize) {
                     scalePageToSize(page, layoutConfig.targetSize, PDFLib.concatTransformationMatrix,
                         PDFLib.pushGraphicsState, PDFLib.popGraphicsState);
                 }
-                entries.push({ item, page });
+                entries.push({ item, page, restartKey: 's', scheme: currentScheme });
             } catch (error) {
                 console.error(`拆檔時處理「${sourceFile.name}」第 ${item.pageNum} 頁失敗：`, error);
             }
         }
 
-        // 頁面標記（頁首／頁尾／頁碼）
+        const pageLabels = computePageLabels(entries);
+        const wmTargets = (wmConfig && wmConfig.enabled) ? parsePageRange(wmRangeSpec, entries.length) : new Set();
+
+        let needCjk = false;
         if (marksConfig.length > 0) {
             const totalPages = entries.length;
-            entries.forEach(({ page, item }, index) => {
-                const { width, height } = page.getSize();
-                if (!(width > 0 && height > 0)) return;
+            for (let index = 0; index < entries.length && !needCjk; index++) {
+                const { item } = entries[index];
                 for (const mark of marksConfig) {
                     const label = formatPageNumber(mark.format, {
-                        n: index + 1,
+                        n: pageLabels[index] !== undefined ? pageLabels[index] : index + 1,
                         total: totalPages,
                         name: item.fileName || '',
                         date: dateText,
                         section: splitIndex,
                         sections: splitTotal,
                     });
-                    if (!label) continue;
-                    const textWidth = watermarkTextWidth(label, mark.size, cjkFont, asciiFont);
-                    const { x, y } = pageNumberPositionXY(mark.position, width, height, textWidth, mark.margin);
-                    try {
-                        drawMixedText(page, label, x, y, mark.size, cjkFont, asciiFont, rgb(0, 0, 0), { cjkFontAvailable });
-                    } catch (e) { /* 單一標記失敗不影響整份輸出 */ }
+                    if (hasNonAscii(label)) { needCjk = true; break; }
+                }
+            }
+        }
+        if (!needCjk && wmConfig && wmConfig.enabled && wmTargets.size > 0 && hasNonAscii(wmConfig.text)) {
+            needCjk = true;
+        }
+
+        const fonts = (marksConfig.length > 0 || (wmConfig && wmConfig.enabled))
+            ? { ...(await prepareFonts(out, needCjk)), rgb, degrees }
+            : null;
+
+        // 頁面標記（頁首／頁尾／頁碼）
+        if (marksConfig.length > 0 && fonts) {
+            const totalPages = entries.length;
+            entries.forEach(({ page, item }, index) => {
+                drawMarksOnPage(page, item, marksConfig, {
+                    n: pageLabels[index] !== undefined ? pageLabels[index] : index + 1,
+                    total: totalPages,
+                    name: item.fileName || '',
+                    date: dateText,
+                    section: splitIndex,
+                    sections: splitTotal,
+                }, fonts);
+            });
+        }
+
+        // 浮水印
+        if (wmConfig && wmConfig.enabled && fonts) {
+            entries.forEach(({ page }, index) => {
+                if (!wmTargets.has(index + 1)) return;
+                try {
+                    page.pushOperators(PDFLib.pushGraphicsState());
+                    drawWatermarkOnPage(page, wmConfig, fonts);
+                    page.pushOperators(PDFLib.popGraphicsState());
+                } catch (wmError) {
+                    console.error('拆檔浮水印繪製失敗：', wmError);
                 }
             });
         }
-        await optimizePdf(out, readCompressConfig());
+
+        await optimizePdf(out, compressConfig);
         return out.save();
     }
 
@@ -1528,11 +1737,12 @@ window.onload = function() {
         if (!enabled) return { enabled: false, n: 1, saddle: false, border: false, order: 'row', sheetSize: null };
         const rawN = parseInt(document.getElementById('impositionNUpSelect').value, 10);
         const n = [1, 2, 4, 6, 9].includes(rawN) ? rawN : 1;
+        const saddle = !!document.getElementById('impositionSaddleCheckbox').checked;
         const sheetKey = document.getElementById('impositionSheetSizeSelect').value;
         return {
-            enabled: n > 1,
+            enabled: saddle || n > 1,
             n,
-            saddle: !!document.getElementById('impositionSaddleCheckbox').checked,
+            saddle,
             border: !!document.getElementById('impositionBorderCheckbox').checked,
             order: document.getElementById('impositionOrderSelect').value === 'column' ? 'column' : 'row',
             sheetSize: sheetKey === 'original' ? null : (SHEET_SIZES[sheetKey] || null),
@@ -1545,6 +1755,7 @@ window.onload = function() {
         document.getElementById('impositionOrderSelect').value = 'row';
         document.getElementById('impositionSaddleCheckbox').checked = false;
         document.getElementById('impositionBorderCheckbox').checked = false;
+        syncSaddleNUpDisabled();
         showNotification('✅ 拼版設定已重設', 'success');
     }
 
@@ -1560,8 +1771,6 @@ window.onload = function() {
         // 原因：pdf-lib 的 removePage() 會把同文件內已建立的 XObject 內容一起清掉
         // （實測：拼完再刪原頁面 → 整張紙空白且不報錯）。改成跨文件 embed，
         // 原頁面被刪掉時就不會影響暫存文件裡的來源，XObject 也還有效。
-        const firstSize = contentEntries[0] && contentEntries[0].page
-            ? contentEntries[0].page.getSize() : { width: 595.28, height: 841.89 };
         const scratch = await PDFDocument.create();
         // pdf-lib 沒有 getPageIndex()，用 getPages() 的位置自己找
         const allPages = pdfDoc.getPages();
@@ -1594,7 +1803,19 @@ window.onload = function() {
         // 每一「面」輸出成一頁 PDF。騎馬釘一張紙有正反兩面，雙面列印後對折；
         // 其他模式一張紙只有一面。slots 已按「第 1 面、第 2 面...」依序排好。
         const first = originals[0];
-        const [sw, sh] = config.sheetSize || (first ? [first.getSize().width, first.getSize().height] : [595.28, 841.89]);
+        let sw = 595.28, sh = 841.89;
+        if (config.sheetSize) {
+            [sw, sh] = config.sheetSize;
+        } else if (first) {
+            const fsz = first.getSize();
+            const frot = ((first.getRotation().angle % 360) + 360) % 360;
+            sw = (frot === 90 || frot === 270) ? fsz.height : fsz.width;
+            sh = (frot === 90 || frot === 270) ? fsz.width : fsz.height;
+        }
+        // 2-up / 6-up / 騎馬釘（欄數 > 列數）自動使用橫向紙張，避免把兩張直式頁面硬擠進直式紙
+        if (cols > rows && sw < sh) {
+            [sw, sh] = [sh, sw];
+        }
         const cellW = sw / cols;
         const cellH = sh / rows;
         const faceCount = slots.length / cellsPerSide;
@@ -1626,17 +1847,31 @@ window.onload = function() {
 
                 const sourcePage = copied[entryIndex];
                 if (!sourcePage || typeof sourcePage.getSize !== 'function') continue;
+                const rot = ((sourcePage.getRotation().angle % 360) + 360) % 360;
                 const size = sourcePage.getSize();
                 if (!(size.width > 0 && size.height > 0)) continue;
                 // 插入的空白頁沒有內容流，embedPage 會在存檔時才失敗；直接留白格
                 if (!sourcePage.node.Contents()) continue;
                 const embedded = await pdfDoc.embedPage(sourcePage);
-                const scale = Math.min(cellW / size.width, cellH / size.height);
-                const w = size.width * scale, h = size.height * scale;
+                const origW = embedded.width, origH = embedded.height;
+                const visW = (rot === 90 || rot === 270) ? origH : origW;
+                const visH = (rot === 90 || rot === 270) ? origW : origH;
+                const scale = Math.min(cellW / visW, cellH / visH);
+                const drawW = visW * scale, drawH = visH * scale;
+                const bx = cellLeft + (cellW - drawW) / 2;
+                const by = cellTop + (cellH - drawH) / 2;
+
+                let drawX = bx, drawY = by, drawAngle = 0;
+                if (rot === 90) { drawX = bx; drawY = by + drawH; drawAngle = -90; }
+                else if (rot === 180) { drawX = bx + drawW; drawY = by + drawH; drawAngle = 180; }
+                else if (rot === 270) { drawX = bx + drawW; drawY = by; drawAngle = 90; }
+
                 sheet.drawPage(embedded, {
-                    x: cellLeft + (cellW - w) / 2,
-                    y: cellTop + (cellH - h) / 2,
-                    xScale: scale, yScale: scale,
+                    x: drawX,
+                    y: drawY,
+                    xScale: scale,
+                    yScale: scale,
+                    ...(drawAngle ? { rotate: PDFLib.degrees(drawAngle) } : {}),
                 });
             }
             // 整面都是補出來的空白時，給一個安全的最小物件，避免後面讀 item.pageNum 爆掉
@@ -1674,7 +1909,7 @@ window.onload = function() {
         if (!text) return all;
 
         const picked = new Set();
-        for (const rawPart of text.split(',')) {
+        for (const rawPart of text.split(/[,，、]/)) {
             const part = rawPart.trim().replace(/[~～—]/g, '-');
             if (!part) continue;
             const range = part.match(/^(\d+)?\s*-\s*(\d+)?$/);
@@ -1723,63 +1958,50 @@ window.onload = function() {
         }, 0);
     }
 
-    // 同一個 ExtGState 名稱可以在不同頁面重複使用（Resources 是每頁各自的），
-    // 只有同一頁要蓋兩次時才需要換名字，否則會多出用不到的資源。
-    function findOrCreateExtGState(page, name, dict) {
-        const context = page.doc.context;
-        const resources = page.node.Resources();
-        if (resources) {
-            const existing = resources.lookup(globalThis.PDFLib.PDFName.of('ExtGState'));
-            if (existing && existing.has && existing.has(globalThis.PDFLib.PDFName.of(name))) {
-                return globalThis.PDFLib.PDFName.of(name);
-            }
-        }
-        return page.node.newExtGState(name, context.obj(dict));
-    }
-
-    // rgb 由呼叫端提供（PDFLib 的解構在 generatePDF 裡，模組層級拿不到）
+    // rgb / degrees 由呼叫端提供
     function drawWatermarkOnPage(page, config, fonts) {
+        const box = page.getCropBox();
+        if (!(box.width > 0 && box.height > 0)) return;
+        const rot = ((page.getRotation().angle % 360) + 360) % 360;
         const wmColor = fonts.rgb(config.color[0], config.color[1], config.color[2]);
         if (config.layout === 'tile') {
-            drawTiledWatermark(page, config, fonts, wmColor);
+            drawTiledWatermark(page, config, fonts, wmColor, box, rot);
             return;
         }
-        const { width, height } = page.getSize();
-        drawMixedText(page, config.text, width / 2, height / 2, config.size, fonts.centerFont, fonts.asciiFont,
-            wmColor, { opacity: config.opacity, rotate: fonts.degrees(config.angle), centerX: true });
+        const visW = (rot === 90 || rot === 270) ? box.height : box.width;
+        const visH = (rot === 90 || rot === 270) ? box.width : box.height;
+        const pt = visualToPagePoint(visW / 2, visH / 2, box, rot);
+        drawMixedText(page, config.text, pt.x, pt.y, config.size, fonts.cjkFont, fonts.asciiFont,
+            wmColor, { cjkFontAvailable: fonts.cjkFontAvailable, opacity: config.opacity, rotate: fonts.degrees(config.angle + pt.rotOffset), centerX: true });
     }
 
-    function drawTiledWatermark(page, config, fonts, wmColor) {
-        const { width, height } = page.getSize();
-        const center = fonts.centerFont;
-        const wmWidth = Math.max(1, watermarkTextWidth(config.text, config.size, center, fonts.asciiFont));
+    function drawTiledWatermark(page, config, fonts, wmColor, box, rot) {
+        const visW = (rot === 90 || rot === 270) ? box.height : box.width;
+        const visH = (rot === 90 || rot === 270) ? box.width : box.height;
+        const cjk = fonts.cjkFont;
+        const safeText = fonts.cjkFontAvailable ? config.text : sanitizeWinAnsi(config.text);
+        const wmWidth = Math.max(1, watermarkTextWidth(safeText, config.size, cjk, fonts.asciiFont));
         const wmHeight = config.size;
-        // 間距要用「旋轉後的包圍盒」算：45 度時旋轉會把高度吃掉一大半，
-        // 只用原始字高算會讓每一列的實際留白愈來愈大（實測會上下各空掉一大塊）。
+        // 間距要用「旋轉後的包圍盒」算
         const rad = Math.abs(config.angle) * Math.PI / 180;
         const cos = Math.cos(rad), sin = Math.sin(rad);
         const boxW = wmWidth * cos + wmHeight * sin;
         const boxH = wmWidth * sin + wmHeight * cos;
         const gapX = boxW + config.size * 0.9;
         const gapY = boxH + config.size * 1.6;
-        const cols = Math.max(1, Math.floor((width + gapX * 0.3) / gapX));
-        const rows = Math.max(1, Math.floor((height + gapY * 0.3) / gapY));
-        if (cols < 1 || rows < 1) {
-            // 字太大、頁太小：退成單一置中，總比畫不出來好
-            drawMixedText(page, config.text, width / 2, height / 2, config.size, center, fonts.asciiFont,
-                wmColor, { opacity: config.opacity, rotate: fonts.degrees(config.angle), centerX: true });
-            return;
-        }
-        const stepX = width / cols;
-        const stepY = height / rows;
+        const cols = Math.max(1, Math.floor((visW + gapX * 0.3) / gapX));
+        const rows = Math.max(1, Math.floor((visH + gapY * 0.3) / gapY));
+        const stepX = visW / cols;
+        const stepY = visH / rows;
         for (let row = 0; row < rows; row++) {
             for (let col = 0; col < cols; col++) {
                 // 棋盤式交錯，避免每一列都對齊看起來像表格
                 const offset = (row % 2) * (stepX / 2);
-                const x = Math.min(width - 4, (col + 0.5) * stepX + offset);
-                const y = (row + 0.5) * stepY;
-                drawMixedText(page, config.text, x, y, config.size, center, fonts.asciiFont,
-                    wmColor, { opacity: config.opacity, rotate: fonts.degrees(config.angle), centerX: true });
+                const vx = Math.min(visW - 4, (col + 0.5) * stepX + offset);
+                const vy = (row + 0.5) * stepY;
+                const pt = visualToPagePoint(vx, vy, box, rot);
+                drawMixedText(page, config.text, pt.x, pt.y, config.size, cjk, fonts.asciiFont,
+                    wmColor, { cjkFontAvailable: fonts.cjkFontAvailable, opacity: config.opacity, rotate: fonts.degrees(config.angle + pt.rotOffset), centerX: true });
             }
         }
     }
@@ -1808,14 +2030,12 @@ window.onload = function() {
                 pages: file.pages.map(p => ({ ...p })),
             } : file)),
             selectedPages: selectedPages.map(p => ({ ...p })),
-            sourceOutlines: new Map(sourceOutlines),
         };
     }
 
     function applySnapshot(snapshot) {
         pdfFiles = snapshot.pdfFiles.map(file => (file ? { ...file, pages: file.pages.map(p => ({ ...p })) } : file));
         selectedPages = snapshot.selectedPages.map(p => ({ ...p }));
-        sourceOutlines = new Map(snapshot.sourceOutlines);
     }
 
     function updateHistoryButtons() {
@@ -1832,9 +2052,10 @@ window.onload = function() {
     }
 
     // 包裝一次「編輯」：先記下變更前的狀態，跑完後補上變更後的狀態，
-    // 然後重繪與排程保存。一次呼叫就是一個 undo 步驟，前後的配對不可能漏掉。
-    // label 相同且在 HISTORY_MERGE_MS 內會合併成一步（例如拖曳排序的連續事件）。
-    function applyEdit(label, fn) {
+    // 然後依範圍重繪與排程保存。一次呼叫就是一個 undo 步驟，前後的配對不可能漏掉。
+    // label 相同且在 HISTORY_MERGE_MS 內會合併成一步（例如拖曳排序或連續旋轉）。
+    function applyEdit(label, fn, opts = {}) {
+        const { renderSource = true, renderTarget = true, renderFiles = true } = opts;
         const collecting = historyDepth === 0 && !isRestoringSession;
         if (collecting) {
             const now = Date.now();
@@ -1855,14 +2076,13 @@ window.onload = function() {
         }
         if (collecting) {
             const top = undoStack[undoStack.length - 1];
-            if (top && !top.after) top.after = makeSnapshot();
-            lastHistoryLabel = null;
-            lastHistoryAt = 0;
+            if (top) top.after = makeSnapshot();
         }
-        updateFileList();
-        renderSourcePages();
-        renderSelectedPages();
+        if (renderFiles) updateFileList();
+        if (renderSource) renderSourcePages();
+        if (renderTarget) renderSelectedPages();
         updateSelectedCountInfo();
+        updateTargetSelectedInfo();
         updateHistoryButtons();
         scheduleSessionSave();
     }
@@ -1875,6 +2095,7 @@ window.onload = function() {
             renderSourcePages();
             renderSelectedPages();
             updateSelectedCountInfo();
+            updateTargetSelectedInfo();
             updateQuickSelectFileOptions();
         } finally {
             historyDepth--;
@@ -1888,8 +2109,8 @@ window.onload = function() {
             showNotification('沒有可以復原的動作了', 'info');
             return;
         }
-        // undoStack 存的是「動作發生前」的狀態，所以直接還原它；
-        // 被還原掉的那一步要進 redoStack，redo 才有正確的出口。
+        lastHistoryLabel = null;
+        lastHistoryAt = 0;
         const entry = undoStack.pop();
         redoStack.push(entry);
         restoreSnapshot(entry.snapshot); // 回到「動作發生前」
@@ -1901,9 +2122,8 @@ window.onload = function() {
             showNotification('沒有可以重做的動作了', 'info');
             return;
         }
-        // redoStack 裡存的是「動作發生前」的狀態，要回到動作後得先記下現況。
-        // 這裡的做法：把「動作後」的狀態還原回去——為此 redo 需要知道動作後的結果，
-        // 所以 undo 時把「動作後的快照」一併保存。
+        lastHistoryLabel = null;
+        lastHistoryAt = 0;
         const entry = redoStack.pop();
         undoStack.push(entry);
         // redo 要回到「動作發生後」，所以用當時記下的 after 快照
@@ -1968,54 +2188,79 @@ window.onload = function() {
         } finally { db.close(); }
     }
 
-    // 組出可寫入 IndexedDB 的工作階段（File 可被結構化複製，直接存）
+    // 組出可寫入 IndexedDB 的工作階段
     async function buildSessionPayload() {
         const files = [];
         let totalBytes = 0;
         for (const file of pdfFiles) {
             if (!file || !file.file) continue;
             totalBytes += file.file.size || 0;
+            let bytes = fileBytesCache.get(file.file);
+            if (!bytes || !bytes.buffer || bytes.buffer.byteLength === 0) {
+                bytes = new Uint8Array(await file.file.arrayBuffer());
+                fileBytesCache.set(file.file, bytes);
+            }
             files.push({
                 name: file.name,
-                bytes: new Uint8Array(await file.file.arrayBuffer()),
+                bytes,
                 outline: file.outline || [],
+                keptPageNums: file.pages.map(p => p.pageNum),
+                sourceRotations: file.pages.map(p => p.sourceRotation || 0),
             });
         }
+        const getVal = (id) => { const el = document.getElementById(id); return el ? el.value : undefined; };
+        const getChecked = (id) => !!(document.getElementById(id) || {}).checked;
         return {
             version: 1,
             savedAt: Date.now(),
             files,
             totalBytes,
-            selectedPages: selectedPages.map(p => ({ ...p })),
-            // Map 不能直接存，轉成陣列
-            sourceOutlines: [...sourceOutlines.entries()].map(([name, map]) => [name, [...map.entries()]]),
+            selectedPages: selectedPages.map(p => {
+                if (!p) return p;
+                const { thumb, ...rest } = p;
+                return rest;
+            }),
             view: { viewMode, thumbnailSize, targetViewMode, targetThumbnailSize },
             tocSettings: {
                 addToc: addTocCheckbox.checked,
-                addBookmarks: !!(document.getElementById('addBookmarksCheckbox') || {}).checked,
-                enableLayout: !!(document.getElementById('enableLayoutCheckbox') || {}).checked,
-                layoutFit: document.getElementById('layoutFitSelect').value,
-                layoutMargin: document.getElementById('layoutMarginInput').value,
-                enableCompress: !!(document.getElementById('enableCompressCheckbox') || {}).checked,
-                compressLevel: document.getElementById('compressLevelSelect').value,
-                uniformSize: document.getElementById('uniformSizeSelect').value,
-                addMarks: !!(document.getElementById('addMarksCheckbox') || {}).checked,
-                headerFormat: document.getElementById('headerFormat').value,
-                headerPosition: document.getElementById('headerPosition').value,
-                footerFormat: document.getElementById('footerFormat').value,
-                footerPosition: document.getElementById('footerPosition').value,
-                pageNumberFormat: document.getElementById('pageNumberFormat').value,
-                pageNumberPosition: document.getElementById('pageNumberPosition').value,
-                pageNumberMargin: document.getElementById('pageNumberMargin').value,
-                pageNumberSize: document.getElementById('pageNumberSize').value,
-                addWatermark: !!(document.getElementById('addWatermarkCheckbox') || {}).checked,
-                watermarkText: document.getElementById('watermarkText').value,
-                watermarkLayout: document.getElementById('watermarkLayout').value,
-                watermarkColor: document.getElementById('watermarkColor').value,
-                watermarkSize: document.getElementById('watermarkSize').value,
-                watermarkOpacity: document.getElementById('watermarkOpacity').value,
-                watermarkAngle: document.getElementById('watermarkAngle').value,
-                watermarkRange: document.getElementById('watermarkRange').value,
+                tocMainTitleSize: getVal('tocMainTitleSize'),
+                tocSectionSize: getVal('tocSectionSize'),
+                tocItemTitleSize: getVal('tocItemTitleSize'),
+                tocPageNumSize: getVal('tocPageNumSize'),
+                tocLineHeight: getVal('tocLineHeight'),
+                addBookmarks: getChecked('addBookmarksCheckbox'),
+                enableSplit: getChecked('enableSplitCheckbox'),
+                splitNameFormat: getVal('splitNameFormat'),
+                splitPadWidth: getVal('splitPadWidth'),
+                enableImposition: getChecked('enableImpositionCheckbox'),
+                impositionNUp: getVal('impositionNUpSelect'),
+                impositionSheetSize: getVal('impositionSheetSizeSelect'),
+                impositionOrder: getVal('impositionOrderSelect'),
+                impositionSaddle: getChecked('impositionSaddleCheckbox'),
+                impositionBorder: getChecked('impositionBorderCheckbox'),
+                enableLayout: getChecked('enableLayoutCheckbox'),
+                layoutFit: getVal('layoutFitSelect'),
+                layoutMargin: getVal('layoutMarginInput'),
+                enableCompress: getChecked('enableCompressCheckbox'),
+                compressLevel: getVal('compressLevelSelect'),
+                uniformSize: getVal('uniformSizeSelect'),
+                addMarks: getChecked('addMarksCheckbox'),
+                headerFormat: getVal('headerFormat'),
+                headerPosition: getVal('headerPosition'),
+                footerFormat: getVal('footerFormat'),
+                footerPosition: getVal('footerPosition'),
+                pageNumberFormat: getVal('pageNumberFormat'),
+                pageNumberPosition: getVal('pageNumberPosition'),
+                pageNumberMargin: getVal('pageNumberMargin'),
+                pageNumberSize: getVal('pageNumberSize'),
+                addWatermark: getChecked('addWatermarkCheckbox'),
+                watermarkText: getVal('watermarkText'),
+                watermarkLayout: getVal('watermarkLayout'),
+                watermarkColor: getVal('watermarkColor'),
+                watermarkSize: getVal('watermarkSize'),
+                watermarkOpacity: getVal('watermarkOpacity'),
+                watermarkAngle: getVal('watermarkAngle'),
+                watermarkRange: getVal('watermarkRange'),
             },
         };
     }
@@ -2088,18 +2333,53 @@ window.onload = function() {
 
         const fileList = payload.files.map(f => new File([f.bytes], f.name, { type: 'application/pdf' }));
         isRestoringSession = true;
-        progress.textContent = '⏳ 正在還原上次的工作階段...';
-        progress.classList.add('active');
+        setProgress('⏳ 正在還原上次的工作階段...');
         try {
             // 用既有的載入流程重建縮圖，再套回編排
             await handleFiles(fileList);
             // 有檔案沒載回來時 fileIndex 會錯位，套用編排只會對到錯的頁
             if (pdfFiles.length !== payload.files.length) throw new Error('部分檔案無法重新載入');
+
+            const allPagesByFile = pdfFiles.map(file => new Map(file.pages.map(pg => [pg.pageNum, pg])));
             payload.files.forEach((f, index) => {
-                if (pdfFiles[index]) pdfFiles[index].outline = f.outline || [];
+                const file = pdfFiles[index];
+                if (!file) return;
+                file.outline = f.outline || [];
+                file.outlineMap = buildOutlineLookup(file.outline);
+                if (Array.isArray(f.keptPageNums)) {
+                    const byNum = allPagesByFile[index];
+                    const restored = [];
+                    f.keptPageNums.forEach((pn, idx) => {
+                        const pg = byNum.get(pn);
+                        if (!pg) return;
+                        if (Array.isArray(f.sourceRotations) && typeof f.sourceRotations[idx] === 'number') {
+                            pg.sourceRotation = f.sourceRotations[idx];
+                        }
+                        restored.push(pg);
+                    });
+                    file.pages = restored;
+                } else if (Array.isArray(f.sourceRotations)) {
+                    file.pages.forEach((pg, idx) => {
+                        if (typeof f.sourceRotations[idx] === 'number') pg.sourceRotation = f.sourceRotations[idx];
+                    });
+                }
             });
-            selectedPages = (payload.selectedPages || []).map(p => ({ ...p }));
-            sourceOutlines = new Map((payload.sourceOutlines || []).map(([name, entries]) => [name, new Map(entries)]));
+
+            selectedPages = (payload.selectedPages || []).map(p => {
+                if (!p) return p;
+                const copy = { ...p };
+                if (copy.type === 'page') {
+                    const map = allPagesByFile[copy.fileIndex];
+                    const srcPage = map ? map.get(copy.pageNum) : null;
+                    const rawThumb = srcPage ? srcPage.thumb : copy.thumb;
+                    copy.thumb = isUsableDataUrl(rawThumb) ? rawThumb : null;
+                    if (srcPage && srcPage.contentBox !== undefined) copy.contentBox = srcPage.contentBox;
+                } else {
+                    copy.thumb = isUsableDataUrl(copy.thumb) ? copy.thumb : null;
+                }
+                return copy;
+            });
+
             if (payload.view) {
                 viewMode = payload.view.viewMode || viewMode;
                 thumbnailSize = payload.view.thumbnailSize || thumbnailSize;
@@ -2107,72 +2387,82 @@ window.onload = function() {
                 targetThumbnailSize = payload.view.targetThumbnailSize || targetThumbnailSize;
             }
             if (payload.tocSettings) {
-                addTocCheckbox.checked = !!payload.tocSettings.addToc;
-                tocSettingsPanel.style.display = addTocCheckbox.checked ? 'block' : 'none';
-                const bmBox = document.getElementById('addBookmarksCheckbox');
-                if (bmBox) bmBox.checked = !!payload.tocSettings.addBookmarks;
-                const marksBox = document.getElementById('addMarksCheckbox');
-                if (marksBox) {
-                    // 舊版工作階段存的是 addPageNumbers，沒有 addMarks 時沿用它的值
-                    const legacy = payload.tocSettings.addPageNumbers;
-                    marksBox.checked = payload.tocSettings.addMarks !== undefined
-                        ? !!payload.tocSettings.addMarks : !!legacy;
-                    marksSettingsPanel.style.display = marksBox.checked ? 'block' : 'none';
-                }
-                const wmBox = document.getElementById('addWatermarkCheckbox');
-                if (wmBox) {
-                    wmBox.checked = !!payload.tocSettings.addWatermark;
-                    watermarkSettingsPanel.style.display = wmBox.checked ? 'block' : 'none';
-                }
+                const s = payload.tocSettings;
                 const setVal = (id, value) => {
                     if (value === undefined || value === null) return;
                     const el = document.getElementById(id);
                     if (el) el.value = value;
                 };
-                const layoutBox = document.getElementById('enableLayoutCheckbox');
-                if (layoutBox) {
-                    layoutBox.checked = !!payload.tocSettings.enableLayout;
-                    layoutSettingsPanel.style.display = layoutBox.checked ? 'block' : 'none';
-                }
-                setVal('layoutFitSelect', payload.tocSettings.layoutFit);
-                setVal('layoutMarginInput', payload.tocSettings.layoutMargin);
-                setVal('uniformSizeSelect', payload.tocSettings.uniformSize);
-                const compressBox = document.getElementById('enableCompressCheckbox');
-                if (compressBox) {
-                    compressBox.checked = !!payload.tocSettings.enableCompress;
-                    compressSettingsPanel.style.display = compressBox.checked ? 'block' : 'none';
-                }
-                setVal('compressLevelSelect', payload.tocSettings.compressLevel);
-                setVal('headerFormat', payload.tocSettings.headerFormat);
-                setVal('headerPosition', payload.tocSettings.headerPosition);
-                setVal('footerFormat', payload.tocSettings.footerFormat);
-                setVal('footerPosition', payload.tocSettings.footerPosition);
-                setVal('pageNumberFormat', payload.tocSettings.pageNumberFormat);
-                setVal('pageNumberPosition', payload.tocSettings.pageNumberPosition);
-                setVal('pageNumberMargin', payload.tocSettings.pageNumberMargin);
-                setVal('pageNumberSize', payload.tocSettings.pageNumberSize);
-                setVal('watermarkText', payload.tocSettings.watermarkText);
-                setVal('watermarkLayout', payload.tocSettings.watermarkLayout);
-                setVal('watermarkColor', payload.tocSettings.watermarkColor);
-                setVal('watermarkSize', payload.tocSettings.watermarkSize);
-                setVal('watermarkOpacity', payload.tocSettings.watermarkOpacity);
-                setVal('watermarkAngle', payload.tocSettings.watermarkAngle);
-                setVal('watermarkRange', payload.tocSettings.watermarkRange);
+                const setCheckPanel = (checkId, panel, checked) => {
+                    const box = document.getElementById(checkId);
+                    if (box) {
+                        box.checked = !!checked;
+                        if (panel) panel.style.display = box.checked ? 'block' : 'none';
+                    }
+                };
+                setCheckPanel('addTocCheckbox', tocSettingsPanel, s.addToc);
+                setVal('tocMainTitleSize', s.tocMainTitleSize);
+                setVal('tocSectionSize', s.tocSectionSize);
+                setVal('tocItemTitleSize', s.tocItemTitleSize);
+                setVal('tocPageNumSize', s.tocPageNumSize);
+                setVal('tocLineHeight', s.tocLineHeight);
+                const bmBox = document.getElementById('addBookmarksCheckbox');
+                if (bmBox) bmBox.checked = !!s.addBookmarks;
+                setCheckPanel('enableSplitCheckbox', splitSettingsPanel, s.enableSplit);
+                setVal('splitNameFormat', s.splitNameFormat);
+                setVal('splitPadWidth', s.splitPadWidth);
+                setCheckPanel('enableImpositionCheckbox', impositionSettingsPanel, s.enableImposition);
+                setVal('impositionNUpSelect', s.impositionNUp);
+                setVal('impositionSheetSizeSelect', s.impositionSheetSize);
+                setVal('impositionOrderSelect', s.impositionOrder);
+                const saddleBox = document.getElementById('impositionSaddleCheckbox');
+                if (saddleBox) saddleBox.checked = !!s.impositionSaddle;
+                const borderBox = document.getElementById('impositionBorderCheckbox');
+                if (borderBox) borderBox.checked = !!s.impositionBorder;
+                syncSaddleNUpDisabled();
+
+                // 舊版工作階段存的是 addPageNumbers，沒有 addMarks 時沿用它的值
+                const marksChecked = s.addMarks !== undefined ? !!s.addMarks : !!s.addPageNumbers;
+                setCheckPanel('addMarksCheckbox', marksSettingsPanel, marksChecked);
+                setCheckPanel('addWatermarkCheckbox', watermarkSettingsPanel, s.addWatermark);
+                setCheckPanel('enableLayoutCheckbox', layoutSettingsPanel, s.enableLayout);
+                setVal('layoutFitSelect', s.layoutFit);
+                setVal('layoutMarginInput', s.layoutMargin);
+                setVal('uniformSizeSelect', s.uniformSize);
+                setCheckPanel('enableCompressCheckbox', compressSettingsPanel, s.enableCompress);
+                setVal('compressLevelSelect', s.compressLevel);
+                setVal('headerFormat', s.headerFormat);
+                setVal('headerPosition', s.headerPosition);
+                setVal('footerFormat', s.footerFormat);
+                setVal('footerPosition', s.footerPosition);
+                setVal('pageNumberFormat', s.pageNumberFormat);
+                setVal('pageNumberPosition', s.pageNumberPosition);
+                setVal('pageNumberMargin', s.pageNumberMargin);
+                setVal('pageNumberSize', s.pageNumberSize);
+                setVal('watermarkText', s.watermarkText);
+                setVal('watermarkLayout', s.watermarkLayout);
+                setVal('watermarkColor', s.watermarkColor);
+                setVal('watermarkSize', s.watermarkSize);
+                setVal('watermarkOpacity', s.watermarkOpacity);
+                setVal('watermarkAngle', s.watermarkAngle);
+                setVal('watermarkRange', s.watermarkRange);
             }
             setViewMode(viewMode);
             setThumbnailSize(thumbnailSize);
             setTargetViewMode(targetViewMode);
             setTargetThumbnailSize(targetThumbnailSize);
+            updateFileList();
+            renderSourcePages();
             renderSelectedPages();
             updateSelectedCountInfo();
+            updateTargetSelectedInfo();
             resetHistory(); // 還原後不讓使用者 undo 回上一個工作階段
-            progress.textContent = `✅ 已還原 ${pdfFiles.length} 個檔案、${selectedPages.length} 個成品項目`;
-            progress.classList.add('success');
-            setTimeout(() => progress.classList.remove('active', 'success'), 3000);
+            setProgress(`✅ 已還原 ${pdfFiles.length} 個檔案、${selectedPages.length} 個成品項目`, 'success', 3000);
         } catch (error) {
             console.error('還原工作階段失敗：', error);
             showNotification('⚠️ 還原工作階段失敗，已略過。', 'error');
-            progress.classList.remove('active');
+            if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
+            progress.classList.remove('active', 'success', 'error');
         } finally {
             isRestoringSession = false;
         }
@@ -2220,35 +2510,38 @@ window.onload = function() {
         }
     }
 
-    // 檔名 -> { 頁碼索引 -> {title, level} }，供預填目錄使用
+    // { 頁碼索引 -> {title, level} }，供預填目錄使用
     function buildOutlineLookup(flat) {
         const byPage = new Map();
         for (const entry of flat) byPage.set(entry.pageIndex, { title: entry.title, level: entry.level });
         return byPage;
     }
 
-    function getOutlineInfoForPage(fileName, pageIndex) {
-        const byPage = sourceOutlines.get(fileName);
-        return (byPage && byPage.get(pageIndex)) || null;
-    }
-
     // 抽取頁面全文（座標、字級）與標題，一次 getTextContent 完成。
-    // items 的 y 為「頂部原點」座標（越小越靠頁頂），供行距重排使用；x 為左側原點。
+    // 以 viewport.transform 轉換座標，旋轉頁的 y 仍維持由上而下、x 由左而右。
     async function extractPageInfo(page, pageNum) {
         let items = [];
         try {
             const textContent = await page.getTextContent();
             if (textContent && textContent.items) {
                 const viewport = page.getViewport({ scale: 1 });
-                const H = viewport.height;
+                const utilTransform = (typeof pdfjsLib !== 'undefined' && pdfjsLib.Util && pdfjsLib.Util.transform)
+                    ? pdfjsLib.Util.transform : null;
                 items = textContent.items
-                    .map(item => ({
-                        s: item.str ? item.str.trim() : '',
-                        x: item.transform ? item.transform[4] : 0,
-                        y: item.transform ? H - item.transform[5] : 0,
-                        w: item.width || 0,
-                        h: item.height || 0,
-                    }))
+                    .map(item => {
+                        const tx = (item.transform && utilTransform)
+                            ? utilTransform(viewport.transform, item.transform)
+                            : null;
+                        const x = tx ? tx[4] : (item.transform ? item.transform[4] : 0);
+                        const y = tx ? tx[5] : (item.transform ? viewport.height - item.transform[5] : 0);
+                        return {
+                            s: item.str ? item.str.trim() : '',
+                            x,
+                            y,
+                            w: item.width || 0,
+                            h: item.height || (tx ? Math.hypot(tx[2], tx[3]) : 0),
+                        };
+                    })
                     .filter(it => it.s.length > 0);
             }
         } catch (error) {
@@ -2311,20 +2604,19 @@ window.onload = function() {
             const stopChars = ['一、', '二、', '（一）', '附註', '說明：', '中華民國'];
             for (const char of stopChars) {
                 const pos = cleanedTitle.indexOf(char);
-                if (pos !== -1) cleanedTitle = cleanedTitle.substring(0, pos).trim();
+                if (pos > 0) cleanedTitle = cleanedTitle.substring(0, pos).trim();
             }
-            const specialKeywords = ["說明", "表", "情形"];
-            let earliestIndex = -1; let keywordLength = 0;
-            for (const keyword of specialKeywords) {
-                const currentIndex = cleanedTitle.indexOf(keyword);
-                if (currentIndex !== -1) {
-                    if (earliestIndex === -1 || currentIndex < earliestIndex) {
-                        earliestIndex = currentIndex; keywordLength = keyword.length;
-                    }
+            const specialRe = /(說明|表|情形)(?=\s|$|[（(：:、，。])/g;
+            let earliestEnd = -1;
+            let match;
+            while ((match = specialRe.exec(cleanedTitle)) !== null) {
+                if (match.index >= 2) {
+                    earliestEnd = match.index + match[1].length;
+                    break;
                 }
             }
-            if (earliestIndex !== -1) {
-                cleanedTitle = cleanedTitle.substring(0, earliestIndex + keywordLength);
+            if (earliestEnd !== -1) {
+                cleanedTitle = cleanedTitle.substring(0, earliestEnd);
             }
             cleanedTitle = normalizeTitleSpaces(cleanedTitle);
             if (cleanedTitle.length > 70) {
@@ -2360,7 +2652,7 @@ window.onload = function() {
         fileList.innerHTML = pdfFiles.map((file, index) => `
             <li class="file-list-item">
                 <span>${esc(file.name)}</span>
-                <button class="btn btn-danger" onclick="removeFile(${index})">✕</button>
+                <button type="button" class="btn btn-danger" onclick="removeFile(${index})">✕</button>
             </li>
         `).join('');
         updateQuickSelectFileOptions();
@@ -2374,8 +2666,8 @@ window.onload = function() {
             return;
         }
         applyEdit('移除來源檔案', () => {
-            if (file) sourceOutlines.delete(file.name);
             pdfFiles.splice(index, 1);
+            lastSourceClickGlobalIndex = null;
             selectedPages = selectedPages.filter(p => p.fileIndex !== index).map(p => {
                 if (p.fileIndex > index) p.fileIndex--;
                 return p;
@@ -2390,29 +2682,35 @@ window.onload = function() {
         if (!clearFilesConfirmMode) {
             clearFilesConfirmMode = true;
             clearBtn.classList.add('confirm-mode');
-            clearBtn.innerHTML = '🗑️ 確定清除所有檔案？';
-            setTimeout(() => {
+            clearBtn.textContent = '🗑️ 確定清除所有檔案？';
+            if (clearFilesTimer) clearTimeout(clearFilesTimer);
+            clearFilesTimer = setTimeout(() => {
+                clearFilesTimer = null;
                 clearFilesConfirmMode = false;
                 clearBtn.classList.remove('confirm-mode');
-                clearBtn.innerHTML = '🗑️ 清除所有檔案';
+                clearBtn.textContent = '🗑️ 清除所有檔案';
             }, 3000);
             return;
         }
+        if (clearFilesTimer) { clearTimeout(clearFilesTimer); clearFilesTimer = null; }
         clearFilesConfirmMode = false;
         clearBtn.classList.remove('confirm-mode');
-        clearBtn.innerHTML = '🗑️ 清除所有檔案';
+        clearBtn.textContent = '🗑️ 清除所有檔案';
         fileInput.value = '';
         // 釋放預覽/生成的暫存資源
         finalPdfBytes = null;
+        lastExportZip = null;
         if (previewModal.open) previewModal.close();
+        pdfFiles = [];
+        selectedPages = [];
+        lastSourceClickGlobalIndex = null;
         resetHistory(); // 全部清掉之後沒有東西可以復原了
+        updateFileList();
+        renderSourcePages();
+        renderSelectedPages();
+        updateSelectedCountInfo();
+        updateTargetSelectedInfo();
         clearSession();
-        applyEdit('清除所有檔案', () => {
-            pdfFiles = [];
-            selectedPages = [];
-            sourceOutlines.clear();
-            lastSourceClickGlobalIndex = null;
-        });
     }
 
     // ======================================================
@@ -2469,8 +2767,6 @@ window.onload = function() {
 
         const checkedAttr = page.isChecked ? 'checked' : '';
         const checkedClass = page.isChecked ? 'checked' : '';
-        const currentRotation = page.sourceRotation || 0;
-        const rotationStyle = `transform: rotate(${currentRotation}deg); transition: transform 0.3s;`;
 
         const clickAction = `onclick="toggleSourceCheck(${fileIndex}, ${pageIndex}, event)"`;
         const checkboxAction = `onclick="event.stopPropagation(); toggleSourceCheck(${fileIndex}, ${pageIndex}, event)"`;
@@ -2623,28 +2919,27 @@ window.onload = function() {
         }
         let addedCount = 0;
         applyEdit('加入右側', () => {
-        pdfFiles.forEach((file, fIndex) => {
-            file.pages.forEach((page, pIndex) => {
-                if (page.isChecked) {
-                    selectedPages.push({ 
-                        type: 'page', 
-                        fileIndex: fIndex, 
-                        pageNum: page.pageNum, 
-                        fileName: file.name, 
-                        thumb: page.thumb, 
-                        firstLine: page.firstLine,
-                        // 來源書籤（若該頁有被書籤指到）：預填目錄與寫入成品書籤都用得到
-                        sourceTitle: page.sourceTitle || null,
-                        level: page.sourceLevel || 0,
-                        contentBox: page.contentBox || null,
-                        rotation: page.sourceRotation || 0 
-                    });
-                    addedCount++;
-                }
+            pdfFiles.forEach((file, fIndex) => {
+                file.pages.forEach((page, pIndex) => {
+                    if (page.isChecked) {
+                        selectedPages.push({
+                            type: 'page',
+                            fileIndex: fIndex,
+                            pageNum: page.pageNum,
+                            fileName: file.name,
+                            thumb: page.thumb,
+                            firstLine: page.firstLine,
+                            // 來源書籤（若該頁有被書籤指到）：預填目錄與寫入成品書籤都用得到
+                            sourceTitle: page.sourceTitle || null,
+                            level: page.sourceLevel || 0,
+                            contentBox: page.contentBox === undefined ? undefined : page.contentBox,
+                            rotation: page.sourceRotation || 0
+                        });
+                        addedCount++;
+                    }
+                });
             });
-        });
-
-        });
+        }, { renderSource: false, renderFiles: false });
         showNotification(`✅ 已加入 ${addedCount} 個頁面到右側`, 'success');
         const container = document.getElementById('selectedPages');
         container.scrollTop = container.scrollHeight;
@@ -2681,6 +2976,7 @@ window.onload = function() {
                 }
             });
             pdfFiles = newPdfFiles;
+            lastSourceClickGlobalIndex = null;
             selectedPages = selectedPages.filter(p => p.type === 'divider' || p.type === 'blank' || indexMap.has(p.fileIndex));
             selectedPages.forEach(p => { if (p.type === 'page') p.fileIndex = indexMap.get(p.fileIndex); });
             // 來源被刪光的小節標題會變成孤兒（後面沒有內容頁），留著只會讓目錄多出空章節。
@@ -2704,7 +3000,7 @@ window.onload = function() {
                     rotatedCount++;
                 });
             });
-        });
+        }, { renderSource: false, renderTarget: false, renderFiles: false });
         applySourceRotationDom();
         showNotification(`↻ 已旋轉 ${rotatedCount} 個頁面`, 'success');
     }
@@ -2766,25 +3062,28 @@ window.onload = function() {
         }
 
         let matchCount = 0;
-        for (const { file } of targetFiles) {
-            file.pages.forEach((page, pIndex) => {
-                const pageNum = page.pageNum;
-                let shouldCheck = false;
-                switch (type) {
-                    case 'all': shouldCheck = true; break;
-                    case 'odd': shouldCheck = (pageNum % 2 !== 0); break;
-                    case 'even': shouldCheck = (pageNum % 2 === 0); break;
-                    case 'first': shouldCheck = (pIndex === 0); break;
-                    case 'last': shouldCheck = (pIndex === file.pages.length - 1); break;
-                    case 'blank': shouldCheck = (page.firstLine === `Page ${pageNum}`); break;
-                }
-                page.isChecked = shouldCheck;
-                if (shouldCheck) matchCount++;
-            });
-        }
+        applyEdit('智慧勾選（來源）', () => {
+            for (const { file } of targetFiles) {
+                file.pages.forEach((page, pIndex) => {
+                    const pageNum = page.pageNum;
+                    let shouldCheck = false;
+                    switch (type) {
+                        case 'all': shouldCheck = true; break;
+                        case 'odd': shouldCheck = (pageNum % 2 !== 0); break;
+                        case 'even': shouldCheck = (pageNum % 2 === 0); break;
+                        case 'first': shouldCheck = (pIndex === 0); break;
+                        case 'last': shouldCheck = (pIndex === file.pages.length - 1); break;
+                        case 'blank':
+                            shouldCheck = page.contentBox === null ||
+                                (page.contentBox === undefined && page.firstLine === `Page ${pageNum}`);
+                            break;
+                    }
+                    page.isChecked = shouldCheck;
+                    if (shouldCheck) matchCount++;
+                });
+            }
+        }, { renderSource: false, renderTarget: false, renderFiles: false });
 
-        const selectAllSource = document.getElementById('selectAllSource');
-        if (selectAllSource) selectAllSource.checked = false;
         syncSourceCheckDom();
         updateSelectedCountInfo();
 
@@ -2828,31 +3127,16 @@ window.onload = function() {
 
     function renderSelectedPages() {
         if (selectedPages.length === 0) {
+            selectedPagesContainer.className = 'selected-pages list-view';
             selectedPagesContainer.innerHTML = '<div class="empty-message"><span class="empty-icon">📋</span>尚未選擇任何頁面<div class="empty-hint">在左側勾選頁面後，點「➕ 加入右側」<br>或使用「⚡ 智慧勾選」快速選取</div></div>';
-            // 即使是空訊息，也重置樣式以免跑版
-            selectedPagesContainer.style.display = 'flex';
-            selectedPagesContainer.style.flexDirection = 'column';
             const selectAllTarget = document.getElementById('selectAllTarget');
             if (selectAllTarget) selectAllTarget.checked = false; // 避免全選框殘留勾選態
             updateTargetSelectedInfo();
             return;
         }
 
+        // 版面（list 的 flex-column 與 grid 的 CSS Grid）統一由 CSS class 控制
         selectedPagesContainer.className = `selected-pages ${targetViewMode}-view`;
-
-        // 依檢視模式設定容器的 flex 方向
-        if (targetViewMode === 'list') {
-            selectedPagesContainer.style.display = 'flex';
-            selectedPagesContainer.style.flexDirection = 'column'; // 強制由上而下
-            selectedPagesContainer.style.flexWrap = 'nowrap';
-            selectedPagesContainer.style.alignContent = 'stretch';
-        } else {
-            // Grid 模式
-            selectedPagesContainer.style.display = 'flex';
-            selectedPagesContainer.style.flexDirection = 'row';
-            selectedPagesContainer.style.flexWrap = 'wrap';
-            selectedPagesContainer.style.alignContent = 'flex-start';
-        }
 
         selectedPagesContainer.innerHTML = selectedPages.map((item, index) => {
              if (!item) return '';
@@ -2868,7 +3152,7 @@ window.onload = function() {
                         <span class="drag-handle">::</span>
                          <div class="selected-divider-title">${esc(item.firstLine || 'New Section')}${empty ? '（空章節，不列入目錄）' : ''}</div>
                         <div class="page-actions">
-                            <button class="btn btn-danger" onclick="removeSelectedPage(${index})">✕</button>
+                            <button type="button" class="btn btn-danger" onclick="removeSelectedPage(${index})">✕</button>
                         </div>
                     </div>`;
             }
@@ -2955,8 +3239,7 @@ window.onload = function() {
             // 小節分隔線沒有 isChecked，不能被當成「未勾選」而意外刪掉；
             // 勾選語意只針對內容頁，分隔線一律保留。
             selectedPages = selectedPages.filter(p => p && (p.type === 'divider' || !p.isChecked));
-            document.getElementById('selectAllTarget').checked = false;
-        });
+        }, { renderSource: false, renderFiles: false });
         showNotification(`已從右側移除 ${initialLen - selectedPages.length} 頁`, 'success');
     }
 
@@ -2972,14 +3255,14 @@ window.onload = function() {
                     p.rotation = (current + deg + 360) % 360;
                 }
             });
-        });
+        }, { renderSource: false, renderTarget: false, renderFiles: false });
         applyTargetRotationDom();
     }
 
     function removeSelectedPage(index) {
         applyEdit('移除單一頁面', () => {
             selectedPages.splice(index, 1);
-        });
+        }, { renderSource: false, renderFiles: false });
     }
 
     // 與左側一致：智慧勾選＝一次篩選（取代現有勾選）。
@@ -2999,21 +3282,27 @@ window.onload = function() {
         }
 
         let count = 0;
-        pageItems.forEach((item, pos) => {
-            let shouldCheck = false;
-            switch (type) {
-                case 'all': shouldCheck = true; break;
-                case 'odd': shouldCheck = (pos % 2 === 0); break;   // 第 1,3,5... 張
-                case 'even': shouldCheck = (pos % 2 === 1); break;  // 第 2,4,6... 張
-                case 'first': shouldCheck = (pos === 0); break;
-                case 'last': shouldCheck = (pos === pageItems.length - 1); break;
-                case 'blank': shouldCheck = !!item.firstLine && /^Page \d+$/.test(item.firstLine); break;
-            }
-            item.isChecked = shouldCheck;
-            if (shouldCheck) count++;
-        });
+        applyEdit('智慧勾選（成品）', () => {
+            pageItems.forEach((item, pos) => {
+                let shouldCheck = false;
+                switch (type) {
+                    case 'all': shouldCheck = true; break;
+                    case 'odd': shouldCheck = (pos % 2 === 0); break;   // 第 1,3,5... 張
+                    case 'even': shouldCheck = (pos % 2 === 1); break;  // 第 2,4,6... 張
+                    case 'first': shouldCheck = (pos === 0); break;
+                    case 'last': shouldCheck = (pos === pageItems.length - 1); break;
+                    case 'blank':
+                        shouldCheck = item.type === 'blank' || item.contentBox === null ||
+                            (item.contentBox === undefined && !!item.firstLine && /^Page \d+$/.test(item.firstLine));
+                        break;
+                }
+                item.isChecked = shouldCheck;
+                if (shouldCheck) count++;
+            });
+        }, { renderSource: false, renderTarget: false, renderFiles: false });
 
-        renderSelectedPages();
+        syncTargetCheckDom();
+        updateTargetSelectedInfo();
         showNotification(count > 0 ? `已勾選右側 ${count} 個頁面` : '沒有符合條件的頁面（原有勾選已清除）', count > 0 ? 'success' : 'info');
     }
 
@@ -3024,19 +3313,22 @@ window.onload = function() {
             clearSelectedConfirmMode = true;
             btn.classList.add('confirm-mode');
             btn.textContent = '確定清空全部？';
-            setTimeout(() => {
+            if (clearSelectedTimer) clearTimeout(clearSelectedTimer);
+            clearSelectedTimer = setTimeout(() => {
+                clearSelectedTimer = null;
                 clearSelectedConfirmMode = false;
                 btn.classList.remove('confirm-mode');
                 btn.textContent = '🗑️ 清空全部';
             }, 3000);
             return;
         }
+        if (clearSelectedTimer) { clearTimeout(clearSelectedTimer); clearSelectedTimer = null; }
         clearSelectedConfirmMode = false;
         btn.classList.remove('confirm-mode');
         btn.textContent = '🗑️ 清空全部';
         applyEdit('清空成品', () => {
             selectedPages = [];
-        });
+        }, { renderSource: false, renderFiles: false });
     }
 
     async function addSectionDivider() {
@@ -3048,7 +3340,7 @@ window.onload = function() {
                     firstLine: title.trim(),
                     id: Date.now()
                 });
-            });
+            }, { renderSource: false, renderFiles: false });
         }
     }
 
@@ -3061,7 +3353,7 @@ window.onload = function() {
         }
         applyEdit('插入空白頁', () => {
             selectedPages.splice(at, 0, { type: 'blank', firstLine: null, thumb: null, rotation: 0 });
-        });
+        }, { renderSource: false, renderFiles: false });
     }
 
     // 空白頁的尺寸跟前一頁一樣，沒有前一頁就用 A4
@@ -3087,7 +3379,7 @@ window.onload = function() {
                 applyEdit('調整頁面順序', () => {
                     const [movedItem] = selectedPages.splice(evt.oldIndex, 1);
                     selectedPages.splice(evt.newIndex, 0, movedItem);
-                });
+                }, { renderSource: false, renderFiles: false });
             }
         });
     }
@@ -3123,7 +3415,8 @@ window.onload = function() {
             .map(p => {
                 // 有指定編號方案時帶出標記，使用者才看得到目前設定
                 const tag = p.scheme ? `[${p.scheme}] ` : '';
-                return tag + '  '.repeat(p.level || 0) + (p.firstLine || `Page ${p.pageNum || '?'}`);
+                const label = p.firstLine || (p.type === 'blank' ? '(空白頁)' : `Page ${p.pageNum || '?'}`);
+                return tag + '  '.repeat(p.level || 0) + label;
             })
             .join('\n');
         tocTextarea.value = titles;
@@ -3145,11 +3438,13 @@ window.onload = function() {
         let hitCount = 0;
         const lines = pageItems.map(item => {
             const file = pdfFiles[item.fileIndex];
-            const info = getOutlineInfoForPage(file && file.name, item.pageNum - 1);
+            const info = (item.type === 'page' && file && file.outlineMap && item.pageNum)
+                ? file.outlineMap.get(item.pageNum - 1)
+                : null;
             if (info) hitCount++;
             // 有來源書籤就用它（含階層），沒有的頁面沿用目前的標題、不縮排
             if (info) return '  '.repeat(info.level) + info.title;
-            return item.firstLine || `Page ${item.pageNum || '?'}`;
+            return item.firstLine || (item.type === 'blank' ? '(空白頁)' : `Page ${item.pageNum || '?'}`);
         });
         tocTextarea.value = lines.join('\n');
         if (hitCount === 0) {
@@ -3176,12 +3471,16 @@ window.onload = function() {
                     if (parsed.scheme) item.scheme = parsed.scheme;
                     else delete item.scheme;
                     const title = parsed.rest.replace(/^[ \t]+/, '').trim();
-                    item.firstLine = title || `Page ${item.pageNum || '?'}`;
+                    if (item.type === 'blank' && (title === '' || title === '(空白頁)')) {
+                        item.firstLine = null;
+                    } else {
+                        item.firstLine = title || `Page ${item.pageNum || '?'}`;
+                    }
                     item.level = levelFromIndent(parsed.rest);
                     titleIndex++;
                 }
             });
-        });
+        }, { renderSource: false, renderFiles: false });
         closeTocEditor();
     }
 
@@ -3220,7 +3519,8 @@ window.onload = function() {
         if (finalFileName.trim() === "") {
             finalFileName = defaultFileName;
         }
-        a.download = finalFileName.endsWith('.pdf') ? finalFileName : finalFileName + '.pdf';
+        const safeName = sanitizeFileName(finalFileName);
+        a.download = /\.pdf$/i.test(safeName) ? safeName : safeName + '.pdf';
 
         document.body.appendChild(a);
         a.click();
@@ -3273,10 +3573,8 @@ window.onload = function() {
         return String(text).replace(/[^\x20-\x7E\u00A0-\u00FF]/g, '?');
     }
 
-    // opts.opacity / opts.rotate 直接轉給 drawText（浮水印用）。
-    // opts.centerX：把 x 當成「中心點」，由呼叫端負責算好總寬再逐段回推。
-    // 預設（不給 opts）行為與原本完全相同，目錄與頁碼不受影響。
-    // 呼叫端注意：沒有中文字型時要傳 cjkFontAvailable:false，中文會被換成 '?'。
+    // opts.opacity / opts.rotate 直接轉給 drawText（浮水印與旋轉頁面標記用）。
+    // opts.centerX：把 (x, y) 當成中心點，沿旋轉方向量出起點並逐段推進，避免旋轉多段文字斷裂。
     function drawMixedText(page, text, x, y, size, cjkFont, asciiFont, color, opts = {}) {
         const { cjkFontAvailable = true, opacity, rotate, centerX = false } = opts;
         const safeText = cjkFontAvailable ? String(text) : sanitizeWinAnsi(text);
@@ -3285,22 +3583,32 @@ window.onload = function() {
         if (typeof opacity === 'number') extra.opacity = opacity;
         if (rotate) extra.rotate = rotate;
 
+        const angleDeg = (rotate && typeof rotate.angle === 'number') ? rotate.angle : 0;
+        const rad = angleDeg * Math.PI / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+
         let cx = x;
+        let cy = y;
+        let totalWidth = 0;
         if (centerX) {
-            // 先量總寬，再從中心點往左推
-            let total = 0;
             for (const run of runs) {
                 const font = run.ascii ? asciiFont : cjkFont;
-                try { total += font.widthOfTextAtSize(run.s, size); } catch (e) { /* 量不到就當 0 */ }
+                try { totalWidth += font.widthOfTextAtSize(run.s, size); } catch (e) { /* 量不到就當 0 */ }
             }
-            cx = x - total / 2;
+            cx = x - (totalWidth / 2) * cos;
+            cy = y - (totalWidth / 2) * sin;
         }
+        let drawnWidth = 0;
         for (const run of runs) {
             const font = run.ascii ? asciiFont : cjkFont;
-            page.drawText(run.s, { x: cx, y: y, size: size, font: font, color: color, ...extra });
-            cx += font.widthOfTextAtSize(run.s, size);
+            page.drawText(run.s, { x: cx, y: cy, size: size, font: font, color: color, ...extra });
+            const w = font.widthOfTextAtSize(run.s, size);
+            cx += w * cos;
+            cy += w * sin;
+            drawnWidth += w;
         }
-        return cx - x; // 回傳總寬度
+        return drawnWidth; // 回傳總寬度
     }
 
     // ------------------------------------------------------
@@ -3330,19 +3638,21 @@ window.onload = function() {
     // 先配置 PDFRef 再互相連結：pdf-lib 的 context.obj() 遇到 PDFRef 會保留參考，
     // 但直接放未註冊的物件會被深拷貝，Next/Prev 的循環參考就會斷掉。
     function buildOutlineTree(doc, entries, PDFString, PDFHexString) {
+        if (!entries || entries.length === 0) return null;
         const ctx = doc.context;
         // 傳進來的 level 是「目錄頁的縮排層級」，最淺的一項不一定是 0
         // （有小節標題時，內容頁是從 1 起算）。書籤樹必須以最淺的那一項當第 0 層，
         // 否則每一項都會因為「找不到 level-1 的父節點」而全部變成頂層。
         const minLevel = entries.reduce((min, entry, index) => (index === 0 ? (entry.level || 0) : Math.min(min, entry.level || 0)), 0);
+        let prevLevel = 0;
         const items = entries.map((entry, index) => {
             const normalized = (entry.level || 0) - minLevel;
-            const prev = index > 0 ? (entries[index - 1].level || 0) - minLevel : 0;
+            const clamped = index === 0 ? 0 : Math.max(0, Math.min(normalized, prevLevel + 1));
+            prevLevel = clamped;
             return {
                 title: entry.title,
-                // 超過上一層深度就往下掉一層就好，避免出現跳級的空層
-                level: Math.max(0, Math.min(normalized, index === 0 ? 0 : prev + 1)),
-                dest: entry.page,
+                level: clamped,
+                dest: entry.page || null,
                 ref: ctx.nextRef(),
                 childIndexes: [],
             };
@@ -3369,9 +3679,9 @@ window.onload = function() {
             const dict = {
                 Title: pdfTextString(item.title, PDFString, PDFHexString),
                 Parent: parentRef,
-                // 目標頁在成品裡可能被旋轉，用 'Fit' 讓閱讀器自己算，最可預期
-                Dest: [item.dest.ref, 'Fit'],
             };
+            // 目標頁在成品裡可能被旋轉，用 'Fit' 讓閱讀器自己算，最可預期
+            if (item.dest && item.dest.ref) dict.Dest = [item.dest.ref, 'Fit'];
             if (prevRef) dict.Prev = prevRef;
             if (nextRef) dict.Next = nextRef;
             if (item.childIndexes.length > 0) {
@@ -3400,91 +3710,145 @@ window.onload = function() {
         return outlineRef;
     }
 
+    async function loadCjkFontBytes() {
+        if (cachedCjkFontBytes) return cachedCjkFontBytes;
+        const fontUrl = './fonts/NotoSansTC-Regular.ttf';
+        const res = await fetch(fontUrl);
+        if (!res.ok) throw new Error(`字型檔案 (${fontUrl}) 載入失敗！ status: ${res.status}`);
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        cachedCjkFontBytes = bytes;
+        return bytes;
+    }
+
+    function hasNonAscii(str) {
+        return /[^\x00-\x7F]/.test(String(str || ''));
+    }
+
+    async function prepareFonts(doc, needCjk) {
+        const { StandardFonts } = PDFLib;
+        const asciiFont = await doc.embedFont(StandardFonts.Helvetica);
+        if (!needCjk) {
+            return { customFont: null, asciiFont, cjkFont: asciiFont, cjkFontAvailable: false };
+        }
+        try {
+            if (typeof fontkit === 'undefined') throw new Error('fontkit 函式庫載入失敗');
+            const fontBytes = await loadCjkFontBytes();
+            doc.registerFontkit(fontkit);
+            const customFont = await doc.embedFont(fontBytes, { subset: true });
+            return { customFont, asciiFont, cjkFont: customFont, cjkFontAvailable: true };
+        } catch (fontError) {
+            console.error('中文字型載入失敗:', fontError);
+            if (!warnedCjkUnavailable) {
+                warnedCjkUnavailable = true;
+                showNotification('警告：無法載入中文字型，中文將以「?」呈現。', 'error');
+            }
+            return { customFont: null, asciiFont, cjkFont: asciiFont, cjkFontAvailable: false };
+        }
+    }
+
     async function generatePDF() {
+        if (isGenerating) return;
         if (typeof PDFLib === 'undefined' || typeof PDFLib.PDFDocument === 'undefined') {
             console.error("PDFLib not available in generatePDF");
             showNotification("錯誤：無法生成 PDF，編輯函式庫載入失敗。", 'error');
             return;
         }
 
-        // degrees 用來把「來源旋轉 + 使用者旋轉」寫進輸出頁
-        const { PDFDocument, rgb, StandardFonts, PDFName, degrees } = PDFLib;
+        const { PDFDocument, rgb, PDFName, degrees } = PDFLib;
 
         const pageItems = selectedPages.filter(p => p && p.type !== 'divider');
         if (pageItems.length === 0) {
-            progress.textContent = '⚠️ 請至少選擇一個頁面';
-            progress.classList.add('active', 'error');
-            setTimeout(() => progress.classList.remove('active', 'error'), 3000);
+            setProgress('⚠️ 請至少選擇一個頁面', 'error', 3000);
             return;
         }
 
+        isGenerating = true;
+        warnedCjkUnavailable = false;
+        const generateBtn = document.getElementById('generateBtn');
+        if (generateBtn) generateBtn.disabled = true;
+
         try {
-            progress.textContent = '⏳ 正在準備生成 PDF...';
-            progress.classList.remove('success', 'error');
-            progress.classList.add('active');
-            
-            let newPdf = await PDFDocument.create();
-            let customFont;
-            let asciiFont;
-            let cjkFontAvailable = true;
-
-            // 建立 PDF-Lib 文件快取
-            const pdfLibDocCache = new Map();
-
-            try {
-                progress.textContent = '正在載入中文字型...';
-                const fontUrl = './fonts/NotoSansTC-Regular.ttf';
-                const fontBytes = await fetch(fontUrl).then(res => {
-                    if (!res.ok) throw new Error(`字型檔案 (${fontUrl}) 載入失敗！ status: ${res.status}`);
-                    return res.arrayBuffer();
-                });
-                
-                if (typeof fontkit === 'undefined') throw new Error("fontkit 函式庫載入失敗");
-                newPdf.registerFontkit(fontkit); 
-                customFont = await newPdf.embedFont(fontBytes);
-                // ASCII 用標準字型（pdf-lib 對 CJK 字型的 ASCII 子集化會產生錯誤 glyph 對映）
-                asciiFont = await newPdf.embedFont(StandardFonts.Helvetica);
-            } catch (fontError) {
-                console.error("中文字型載入失敗:", fontError);
-                cjkFontAvailable = false;
-                showNotification('警告：無法載入中文字型，目錄中的中文會以「?」呈現。', 'error');
-                try {
-                    // customFont 保持 undefined：要不要用 CJK 字型由 cjkFontAvailable 決定，
-                    // 呼叫端一律傳 cjkFontAvailable ? customFont : asciiFont。
-                    asciiFont = await newPdf.embedFont(StandardFonts.Helvetica);
-                } catch (embedError) {
-                    console.error("Failed to embed fallback font:", embedError);
-                    showNotification("致命錯誤：無法嵌入預設字型。", 'error');
-                    progress.textContent = '❌ 生成失敗：無法嵌入字型';
-                    progress.classList.add('active', 'error');
-                    return;
-                }
-            }
-            
-            // 沒有中文字型時 cjkFont 就等於 asciiFont，並由 cjkFontAvailable 讓文字先被換成 '?'。
-            // 只判斷一次，避免每個呼叫點各寫一次三元式（漏掉任何一個就會踩到 undefined 字型）。
-            const cjkFont = cjkFontAvailable ? customFont : asciiFont;
+            setProgress('⏳ 正在準備生成 PDF...');
 
             const addToc = addTocCheckbox.checked;
             const addMarks = !!(document.getElementById('addMarksCheckbox') || {}).checked;
+            const marksConfig = addMarks ? readMarksConfig() : [];
+            const addWatermark = !!(document.getElementById('addWatermarkCheckbox') || {}).checked;
+            const wmConfig = addWatermark ? readWatermarkConfig() : { enabled: false };
+            const wmRangeSpec = (document.getElementById('watermarkRange') || {}).value || '';
             const layoutConfig = readLayoutConfig();
             const impositionConfig = readImpositionConfig();
             const splitConfig = readSplitConfig();
+            const compressConfig = readCompressConfig();
             const addBookmarks = !!(document.getElementById('addBookmarksCheckbox') || {}).checked;
 
+            const today = new Date();
+            const pad2 = (n) => String(n).padStart(2, '0');
+            const dateText = `${today.getFullYear()}-${pad2(today.getMonth() + 1)}-${pad2(today.getDate())}`;
+
+            // 建立 PDF-Lib 來源文件快取（拆檔與單檔模式共用）
+            const pdfLibDocCache = new Map();
+
+            // --- 依小節拆成多檔（打包 ZIP 下載）---
+            // 直接走拆檔分支，避免先組完一整份單檔再丟棄
+            if (splitConfig.enabled) {
+                setProgress('正在拆成多檔...');
+                const groups = groupPagesBySection(selectedPages);
+                const names = buildSplitFileNames(groups, splitConfig, dateText);
+                const zipped = [];
+                for (let i = 0; i < groups.length; i++) {
+                    setProgress(`正在產生第 ${i + 1}/${groups.length} 個檔案...`);
+                    try {
+                        const bytes = await buildSplitPdf(groups[i].items, {
+                            layoutConfig, marksConfig, wmConfig, wmRangeSpec, compressConfig,
+                            splitIndex: i + 1, splitTotal: groups.length, dateText, pdfLibDocCache,
+                        });
+                        zipped.push({ name: names[i], data: bytes });
+                    } catch (splitError) {
+                        console.error(`產生「${names[i]}」失敗：`, splitError);
+                    }
+                }
+                if (zipped.length === 0) {
+                    showNotification('⚠️ 拆檔沒有產生任何檔案。', 'error');
+                    setProgress('❌ 拆檔失敗', 'error', 5000);
+                } else {
+                    const zipBytes = buildZip(zipped);
+                    lastExportZip = zipBytes;
+                    const zipName = `重組後的PDF_${dateText}_${zipped.length}檔.zip`;
+                    downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
+                    showNotification(`✅ 已產生 ${zipped.length} 個檔案（ZIP）`, 'success');
+                    setProgress('✅ 拆檔完成！', 'success', 5000);
+                }
+                return;
+            }
+
+            let newPdf = await PDFDocument.create();
+
             // --- 合併內容頁 ---
-            // 先合併、再畫目錄：目錄的頁碼與超連結必須對應「真的進了輸出」的內容頁。
-            // 若某頁複製失敗還照樣印一行，後面所有頁碼與超連結都會整體位移。
             let contentEntries = []; // 依 selectedPages 順序，只放成功複製的內容頁
             let pageCounterForContent = 0;
+            let currentSection = 0;
+            let currentScheme = null;
 
             for (const item of selectedPages) {
-                if (!item || item.type === 'divider') continue;
+                if (!item) continue;
+                if (item.type === 'divider') {
+                    currentSection++;
+                    currentScheme = null;
+                    continue;
+                }
                 pageCounterForContent++;
-                progress.textContent = `正在合併頁面 (${pageCounterForContent}/${pageItems.length})...`;
+                setProgress(`正在合併頁面 (${pageCounterForContent}/${pageItems.length})...`);
+                if (item.scheme) currentScheme = item.scheme;
+
                 if (item.type === 'blank') {
                     const prev = contentEntries[contentEntries.length - 1];
-                    contentEntries.push({ item, page: addBlankPdfPage(newPdf, prev && prev.page, item.rotation) });
+                    contentEntries.push({
+                        item,
+                        page: addBlankPdfPage(newPdf, prev && prev.page, item.rotation),
+                        section: currentSection,
+                        scheme: currentScheme,
+                    });
                     continue;
                 }
 
@@ -3502,8 +3866,6 @@ window.onload = function() {
                         sourcePdf = pdfLibDocCache.get(item.fileIndex);
                     } else {
                         const freshArrayBuffer = await sourceFile.file.arrayBuffer();
-                        // throwOnInvalidObject:false：公部門／掃描件的 PDF 常有小瑕疵，
-                        // 用預設值會整份載入失敗，這裡盡量搶救可用的頁面。
                         sourcePdf = await PDFDocument.load(freshArrayBuffer, {
                             ignoreEncryption: true,
                             updateMetadata: false,
@@ -3519,20 +3881,20 @@ window.onload = function() {
                     }
 
                     const [copiedPage] = await newPdf.copyPages(sourcePdf, [item.pageNum - 1]);
-                    // copyPages 會保留來源角度，疊加使用者旋轉
                     const existingRotation = copiedPage.getRotation().angle;
-                    let newPage = newPdf.addPage(copiedPage);
-
+                    const newPage = newPdf.addPage(copiedPage);
                     const userRotation = item.rotation || 0;
-                    const totalRotation = (existingRotation + userRotation) % 360;
-
+                    const totalRotation = ((existingRotation + userRotation) % 360 + 360) % 360;
                     newPage.setRotation(degrees(totalRotation));
 
-                    // 裁切先做（只改頁面框，不動內容）。統一尺寸在內容合併完、目錄排版前處理，
-                    // 見 scalePageToSize 的說明。
                     if (layoutConfig.fit !== 'original') applyCropBox(newPage, item, layoutConfig);
 
-                    contentEntries.push({ item, page: newPage });
+                    contentEntries.push({
+                        item,
+                        page: newPage,
+                        section: currentSection,
+                        scheme: currentScheme,
+                    });
                 } catch (loadError) {
                     console.error(`Error loading/copying page ${item.pageNum} from ${sourceFile.name}:`, loadError);
                     showNotification(`錯誤：無法處理檔案 "${sourceFile.name}" 第 ${item.pageNum} 頁。`, 'error');
@@ -3540,10 +3902,8 @@ window.onload = function() {
             }
 
             // --- 統一頁面尺寸 ---
-            // 放在這裡的原因：裁切已經套用、目錄頁還沒排版。頁面物件不變，
-            // 所以後續的目錄超連結、書籤、頁碼與浮水印都會落在正確的位置。
             if (layoutConfig.targetSize && contentEntries.length > 0) {
-                progress.textContent = '正在統一頁面尺寸...';
+                setProgress('正在統一頁面尺寸...');
                 for (const { page } of contentEntries) {
                     try {
                         scalePageToSize(page, layoutConfig.targetSize, PDFLib.concatTransformationMatrix,
@@ -3555,15 +3915,11 @@ window.onload = function() {
             }
 
             // --- 一頁多張／騎馬釘拼版 ---
-            // 放在目錄排版之前：拼版會重建頁面並移除原頁面，之後的目錄超連結、
-            // 書籤、頁碼與浮水印都會落在拼版後的紙張上。
-            // itemEntries：每個成品項目一筆；contentEntries：輸出的實體頁（拼版後是紙張）。
-            // sheetIndex 把前者對到後者，目錄頁碼、超連結、書籤與頁碼才不會錯位。
             const itemEntries = contentEntries;
             itemEntries.forEach((entry, index) => { entry.sheetIndex = index; });
             if (impositionConfig.enabled && contentEntries.length > 0) {
                 itemEntries.forEach(entry => { entry.sheetIndex = undefined; });
-                progress.textContent = '正在拼版...';
+                setProgress('正在拼版...');
                 try {
                     contentEntries = await buildImposition(newPdf, contentEntries, impositionConfig, { rgb, PDFDocument });
                 } catch (impError) {
@@ -3575,8 +3931,6 @@ window.onload = function() {
             }
 
             // --- 大綱項目（目錄頁與書籤共用同一份）---
-            // 只列「有被當成標題的頁」與小節標題。若每一頁都列，200 頁的文件會得到
-            // 200 個書籤——那是一份清單，不是目錄。
             const outlineEntries = [];
             {
                 let contentIdx = 0;
@@ -3584,12 +3938,11 @@ window.onload = function() {
                     if (!item) continue;
                     if (item.type === 'divider') {
                         outlineEntries.push({ kind: 'divider', title: item.firstLine || 'New Section', level: 0, contentIndex: -1 });
-                    } else if (contentIdx < itemEntries.length) {
+                    } else if (contentIdx < itemEntries.length && itemEntries[contentIdx].item === item) {
                         const contentItem = itemEntries[contentIdx].item;
                         const sheetIndex = itemEntries[contentIdx].sheetIndex;
                         const autoTitle = `Page ${contentItem.pageNum || '?'}`;
                         const title = contentItem.firstLine || autoTitle;
-                        // 有自訂標題（來自目錄編輯或來源書籤）才算一個大綱節點
                         if (title && title !== autoTitle) {
                             outlineEntries.push({
                                 kind: 'page',
@@ -3604,49 +3957,101 @@ window.onload = function() {
                 while (outlineEntries.length > 0 && outlineEntries[outlineEntries.length - 1].kind === 'divider') outlineEntries.pop();
             }
 
+            // --- 目錄設定與頁數模擬（先算總目錄頁數與分節頁碼，目錄頁才能直接印出正確頁碼）---
+            const shouldBuildToc = addToc && outlineEntries.length > 0;
+            const TOC_CONFIG = {
+                MAIN_TITLE_SIZE: clampNumber(document.getElementById('tocMainTitleSize').value, 12, 32, 20),
+                SECTION_TITLE_SIZE: clampNumber(document.getElementById('tocSectionSize').value, 10, 24, 14),
+                ITEM_TITLE_SIZE: clampNumber(document.getElementById('tocItemTitleSize').value, 8, 20, 12),
+                ITEM_PAGENUM_SIZE: clampNumber(document.getElementById('tocPageNumSize').value, 8, 20, 12),
+                LINE_HEIGHT: clampNumber(document.getElementById('tocLineHeight').value, 15, 40, TOC_LINE_HEIGHT_DEFAULT),
+            };
+            let totalTocPages = 0;
+            if (shouldBuildToc) {
+                let simY = 595 - 90;
+                totalTocPages = 1;
+                for (const item of outlineEntries) {
+                    if (simY < 50) { totalTocPages++; simY = 595 - 90; }
+                    simY -= (item.kind === 'divider') ? 35 : TOC_CONFIG.LINE_HEIGHT;
+                }
+            }
+
+            // --- 分節編號 ---
+            const hasSections = selectedPages.some(item => item && item.type === 'divider');
+            itemEntries.forEach(entry => {
+                entry.restartKey = hasSections ? `s${entry.section}` : 'all';
+            });
+            if (contentEntries !== itemEntries) {
+                const firstOnSheet = new Map();
+                for (const entry of itemEntries) {
+                    if (entry.sheetIndex !== undefined && !firstOnSheet.has(entry.sheetIndex)) firstOnSheet.set(entry.sheetIndex, entry);
+                }
+                contentEntries.forEach((sheet, index) => {
+                    const first = firstOnSheet.get(index);
+                    sheet.restartKey = first ? first.restartKey : undefined;
+                    sheet.scheme = first ? first.scheme : null;
+                });
+            }
+            const pageLabels = computePageLabels(contentEntries);
+            if (!hasSections) {
+                contentEntries.forEach((entry, index) => { pageLabels[index] = String(index + 1 + totalTocPages); });
+            }
+
+            // --- 按需嵌入字型（沒有用到任何 CJK 疊字時不載入 6.8MB 中文字型，且啟用子集化）---
+            const wmTargets = (wmConfig.enabled && contentEntries.length > 0)
+                ? parsePageRange(wmRangeSpec, contentEntries.length)
+                : new Set();
+            let needCjk = shouldBuildToc;
+            if (!needCjk && marksConfig.length > 0 && contentEntries.length > 0) {
+                const totalPagesForCheck = contentEntries.length + totalTocPages;
+                for (let index = 0; index < contentEntries.length && !needCjk; index++) {
+                    const { item } = contentEntries[index];
+                    for (const mark of marksConfig) {
+                        const label = formatPageNumber(mark.format, {
+                            n: pageLabels[index] !== undefined ? pageLabels[index] : index + 1 + totalTocPages,
+                            total: totalPagesForCheck,
+                            name: item.fileName || '',
+                            date: dateText,
+                        });
+                        if (hasNonAscii(label)) { needCjk = true; break; }
+                    }
+                }
+            }
+            if (!needCjk && wmConfig.enabled && wmTargets.size > 0 && hasNonAscii(wmConfig.text)) {
+                needCjk = true;
+            }
+
+            let fonts = null;
+            if (shouldBuildToc || (marksConfig.length > 0 && contentEntries.length > 0) || (wmConfig.enabled && wmTargets.size > 0)) {
+                if (needCjk) setProgress('正在載入中文字型...');
+                try {
+                    fonts = { ...(await prepareFonts(newPdf, needCjk)), rgb, degrees };
+                } catch (embedError) {
+                    console.error("Failed to embed fallback font:", embedError);
+                    showNotification("致命錯誤：無法嵌入預設字型。", 'error');
+                    setProgress('❌ 生成失敗：無法嵌入字型', 'error');
+                    return;
+                }
+            }
+
             // --- 建立目錄頁 (TOC) ---
             const tocLinkData = [];
             let tocPageCount = 0;
 
-            if (addToc) {
-                progress.textContent = '正在建立目錄頁...';
-
-                // 沒有中文字型時，Helvetica 遇到中文會直接丟錯（該行會整條消失），
-                // 所以先換成 '?' 再量寬度與繪製，行為與實際輸出一致。
+            if (shouldBuildToc && fonts) {
+                setProgress('正在建立目錄頁...');
+                const { asciiFont, cjkFont, cjkFontAvailable } = fonts;
                 const enc = cjkFontAvailable ? (t) => String(t) : sanitizeWinAnsi;
-
-                const readSize = (id, fallback) => {
-                    const v = parseInt(document.getElementById(id).value, 10);
-                    return Number.isFinite(v) ? v : fallback;
-                };
-                const TOC_CONFIG = {
-                    MAIN_TITLE_SIZE: readSize('tocMainTitleSize', 20),
-                    SECTION_TITLE_SIZE: readSize('tocSectionSize', 14),
-                    ITEM_TITLE_SIZE: readSize('tocItemTitleSize', 12),
-                    ITEM_PAGENUM_SIZE: readSize('tocPageNumSize', 12),
-                    LINE_HEIGHT: readSize('tocLineHeight', TOC_LINE_HEIGHT_DEFAULT)
-                };
-
+                const ellipsis = cjkFontAvailable ? '…' : '...';
                 const tocItems = outlineEntries;
 
-                // 先模擬排版計算目錄總頁數，否則跨頁目錄的頁碼會少算
-                let simY = 595 - 90;
-                let totalTocPages = 1;
-                for (const item of tocItems) {
-                    if (simY < 50) { totalTocPages++; simY = 595 - 90; }
-                    simY -= (item.kind === 'divider') ? 35 : TOC_CONFIG.LINE_HEIGHT;
-                }
-
-                // 內容頁已經先合併進文件，目錄頁必須插到最前面（不能 addPage，那會排到最後）。
-                // 注意要插在「已插入的目錄頁之後」，否則第二張目錄會跑到第一張前面，
-                // 整份目錄的順序就反了（頁碼與超連結看起來沒錯，實際內容是倒的）。
                 let tocInsertIndex = 0;
                 const newTocPage = () => {
                     const p = newPdf.insertPage(tocInsertIndex, [842, 595]); // 橫向 A4
                     tocInsertIndex++;
                     tocPageCount++;
                     drawMixedText(p, tocPageCount === 1 ? '目錄' : '目錄 (續)', 50, 595 - 50,
-                        TOC_CONFIG.MAIN_TITLE_SIZE, cjkFontAvailable ? customFont : asciiFont, asciiFont, rgb(0, 0, 0),
+                        TOC_CONFIG.MAIN_TITLE_SIZE, cjkFont, asciiFont, rgb(0, 0, 0),
                         { cjkFontAvailable });
                     return p;
                 };
@@ -3655,52 +4060,58 @@ window.onload = function() {
                 let yPosition = 595 - 90;
 
                 for (const tocItem of tocItems) {
-                    // TOC 換頁處理
                     if (yPosition < 50) {
                         tocPage = newTocPage();
                         yPosition = 595 - 90;
                     }
 
-                    // 目錄頁的縮排：每層 14pt，最多縮到剩 120pt 的標題空間
                     const indent = Math.min((tocItem.level || 0) * 14, 120);
 
                     if (tocItem.kind === 'divider') {
                         yPosition -= 10;
-                        drawMixedText(tocPage, enc(tocItem.title), 50 + indent, yPosition, TOC_CONFIG.SECTION_TITLE_SIZE,
-                            cjkFontAvailable ? customFont : asciiFont, asciiFont, rgb(0, 0, 0),
-                            { cjkFontAvailable });
+                        let divTitle = enc(tocItem.title);
+                        const divMaxW = tocPage.getWidth() - (50 + indent) - 50;
+                        let divW = 0;
+                        try { divW = mixedTextWidth(divTitle, TOC_CONFIG.SECTION_TITLE_SIZE, cjkFont, asciiFont); } catch (e) {}
+                        while (divW > divMaxW && divTitle.length > 5) {
+                            divTitle = (divTitle.endsWith(ellipsis) ? divTitle.slice(0, -ellipsis.length) : divTitle).slice(0, -1) + ellipsis;
+                            try { divW = mixedTextWidth(divTitle, TOC_CONFIG.SECTION_TITLE_SIZE, cjkFont, asciiFont); } catch (e) { divW = 0; }
+                        }
+                        drawMixedText(tocPage, divTitle, 50 + indent, yPosition, TOC_CONFIG.SECTION_TITLE_SIZE,
+                            cjkFont, asciiFont, rgb(0, 0, 0), { cjkFontAvailable });
                         yPosition -= 25;
                         continue;
                     }
 
                     const title = enc(tocItem.title);
-                    const pageNumStr = `${tocItem.contentIndex + 1 + totalTocPages}`;
+                    const pageNumStr = enc(pageLabels[tocItem.contentIndex] !== undefined
+                        ? pageLabels[tocItem.contentIndex]
+                        : `${tocItem.contentIndex + 1 + totalTocPages}`);
 
                     const leftMargin = 70 + indent;
                     const rightMargin = 50;
                     const pageContentWidth = tocPage.getWidth() - leftMargin - rightMargin;
 
                     let pageNumWidth = 0;
-                    try { pageNumWidth = mixedTextWidth(pageNumStr, TOC_CONFIG.ITEM_PAGENUM_SIZE, customFont, asciiFont); } catch (e) {}
+                    try { pageNumWidth = mixedTextWidth(pageNumStr, TOC_CONFIG.ITEM_PAGENUM_SIZE, cjkFont, asciiFont); } catch (e) {}
 
                     let truncatedTitle = title;
                     let titleWidth = 0;
-                    try { titleWidth = mixedTextWidth(truncatedTitle, TOC_CONFIG.ITEM_TITLE_SIZE, customFont, asciiFont); } catch (e) {}
+                    try { titleWidth = mixedTextWidth(truncatedTitle, TOC_CONFIG.ITEM_TITLE_SIZE, cjkFont, asciiFont); } catch (e) {}
 
-                    // 截斷迴圈：每次真的少一個字（先去掉上一次加的省略號再加回），
-                    // 原本的 slice(0,-2)+'…' 長度可能不減反增，最壞情況會多繞很多圈。
                     const minDotSpace = 20;
                     while (titleWidth > 0 && pageContentWidth > 0 && (titleWidth + pageNumWidth + minDotSpace > pageContentWidth) && truncatedTitle.length > 5) {
-                        truncatedTitle = truncatedTitle.replace(/…$/, '').slice(0, -1) + '…';
-                        try { titleWidth = mixedTextWidth(truncatedTitle, TOC_CONFIG.ITEM_TITLE_SIZE, customFont, asciiFont); } catch (e) { titleWidth = 0; }
+                        truncatedTitle = (truncatedTitle.endsWith(ellipsis) ? truncatedTitle.slice(0, -ellipsis.length) : truncatedTitle).slice(0, -1) + ellipsis;
+                        try { titleWidth = mixedTextWidth(truncatedTitle, TOC_CONFIG.ITEM_TITLE_SIZE, cjkFont, asciiFont); } catch (e) { titleWidth = 0; }
                     }
 
                     // 繪製標題
                     drawMixedText(tocPage, truncatedTitle, leftMargin, yPosition, TOC_CONFIG.ITEM_TITLE_SIZE,
-                        cjkFontAvailable ? customFont : asciiFont, asciiFont, rgb(0, 0, 0), { cjkFontAvailable });
+                        cjkFont, asciiFont, rgb(0, 0, 0), { cjkFontAvailable });
 
                     // 繪製頁碼
-                    drawMixedText(tocPage, pageNumStr, tocPage.getWidth() - rightMargin - pageNumWidth, yPosition, TOC_CONFIG.ITEM_PAGENUM_SIZE, customFont, asciiFont, rgb(0, 0, 0));
+                    drawMixedText(tocPage, pageNumStr, tocPage.getWidth() - rightMargin - pageNumWidth, yPosition,
+                        TOC_CONFIG.ITEM_PAGENUM_SIZE, cjkFont, asciiFont, rgb(0, 0, 0), { cjkFontAvailable });
 
                     // 繪製點點
                     let dotWidth = 0;
@@ -3738,139 +4149,63 @@ window.onload = function() {
             }
 
             // --- 頁面標記：頁首／頁尾／頁碼 ---
-            // 三者共用變數替換與位置計算，所以在這裡一次畫完。
-            // 時機：目錄頁數已確定（{total} 要含目錄頁）、且在其他內容之後，標記才不會被蓋掉。
-            //
-            // {n} 支援分節編號（正文用 1,2,3、附錄用 i,ii,iii）。規則刻意保持單純可預期：
-            //   * 編號在每個小節的第一頁重新起算
-            //   * 沒有小節時整份連續編號（與原本行為相同）
-            //   * 編號方案由目錄編輯器的行首標記指定（例如 [roman-lower]），同一小節內沿用，
-            //     後續頁面不需要重複標記
-            // 有沒有小節，決定 {n} 的語意：
-            //   沒有小節 → 整份連續編號，且含目錄頁位移（與這功能加入前的行為一致）
-            //   有小節   → 每個小節重新起算，並依該小節指定的方案編號
-            // 這樣「原本就用得好好的文件」不會因為新功能而改變頁碼。
-            const hasSections = selectedPages.some(item => item && item.type === 'divider');
-            {
-                let section = 0;
-                let contentIdx = 0;
-                let inheritedScheme = null;
-                for (const item of selectedPages) {
-                    if (!item) continue;
-                    if (item.type === 'divider') { section++; continue; }
-                    if (contentIdx >= itemEntries.length) break;
-                    const entry = itemEntries[contentIdx];
-                    entry.restartKey = hasSections ? `s${section}` : 'all';
-                    if (item.scheme) inheritedScheme = item.scheme;
-                    entry.scheme = inheritedScheme;
-                    contentIdx++;
-                }
-            }
-            // 拼版後一張紙沿用它第一個頁面的分節與編號方案
-            if (contentEntries !== itemEntries) {
-                const firstOnSheet = new Map();
-                for (const entry of itemEntries) {
-                    if (entry.sheetIndex !== undefined && !firstOnSheet.has(entry.sheetIndex)) firstOnSheet.set(entry.sheetIndex, entry);
-                }
-                contentEntries.forEach((sheet, index) => {
-                    const first = firstOnSheet.get(index);
-                    sheet.restartKey = first ? first.restartKey : undefined;
-                    sheet.scheme = first ? first.scheme : null;
+            if (marksConfig.length > 0 && contentEntries.length > 0 && fonts) {
+                setProgress('正在加上頁面標記...');
+                const totalPages = contentEntries.length + tocPageCount;
+                contentEntries.forEach(({ page, item }, index) => {
+                    drawMarksOnPage(page, item, marksConfig, {
+                        n: pageLabels[index] !== undefined ? pageLabels[index] : index + 1 + tocPageCount,
+                        total: totalPages,
+                        name: item.fileName || '',
+                        date: dateText,
+                    }, fonts);
                 });
-            }
-            const pageLabels = computePageLabels(contentEntries);
-            // 沒有小節時，{n} 維持「含目錄頁位移的實體頁序」
-            if (!hasSections) {
-                contentEntries.forEach((entry, index) => { pageLabels[index] = String(index + 1 + tocPageCount); });
-            }
-
-            if (addMarks) {
-                const marks = readMarksConfig();
-                if (marks.length > 0) {
-                    progress.textContent = '正在加上頁面標記...';
-                    const totalPages = contentEntries.length + tocPageCount;
-                    const today = new Date();
-                    const pad2 = (n) => String(n).padStart(2, '0');
-                    const dateText = `${today.getFullYear()}-${pad2(today.getMonth() + 1)}-${pad2(today.getDate())}`;
-                    contentEntries.forEach(({ page, item }, index) => {
-                        const { width, height } = page.getSize();
-                        if (!(width > 0 && height > 0)) return;
-                        for (const mark of marks) {
-                            const label = formatPageNumber(mark.format, {
-                                // {n} 用分節編號（未指定方案時就是 1,2,3...）
-                                n: pageLabels[index] !== undefined ? pageLabels[index] : index + 1 + tocPageCount,
-                                // {total} 含目錄頁：使用者看到的實體總頁數
-                                total: totalPages,
-                                name: item.fileName || '',
-                                date: dateText,
-                            });
-                            if (!label) continue;
-                            const textWidth = watermarkTextWidth(label, mark.size, cjkFont, asciiFont);
-                            const { x, y } = pageNumberPositionXY(mark.position, width, height, textWidth, mark.margin);
-                            try {
-                                drawMixedText(page, label, x, y, mark.size, cjkFont, asciiFont, rgb(0, 0, 0),
-                                    { cjkFontAvailable });
-                            } catch (markError) {
-                                console.error(`頁面標記（${mark.key}）繪製失敗：`, markError);
-                            }
-                        }
-                    });
-                }
             }
 
             // --- 浮水印／印章 ---
-            // 畫在所有內容與頁碼之後：浮水印要蓋在最上層才不會被後面的繪製蓋掉。
-            // 頁碼範圍以「成品內容頁」為準（不含目錄頁），跟使用者在右側看到的順序一致。
-            const addWatermark = !!(document.getElementById('addWatermarkCheckbox') || {}).checked;
-
-            if (addWatermark && contentEntries.length > 0) {
-                const wmConfig = readWatermarkConfig();
-                if (wmConfig.enabled) {
-                    progress.textContent = '正在加上浮水印...';
-                    const targets = parsePageRange(document.getElementById('watermarkRange').value, contentEntries.length);
-                    const wmFonts = { centerFont: cjkFont, asciiFont, rgb, degrees };
-                    contentEntries.forEach(({ page }, index) => {
-                        if (!targets.has(index + 1)) return;
-                        try {
-                            // 用 q/Q 包住：透明度等圖形狀態不會外洩到後續繪製
-                            page.pushOperators(PDFLib.pushGraphicsState());
-                            drawWatermarkOnPage(page, wmConfig, wmFonts);
-                            page.pushOperators(PDFLib.popGraphicsState());
-                        } catch (wmError) {
-                            console.error('浮水印繪製失敗：', wmError);
-                        }
-                    });
-                }
+            if (wmConfig.enabled && contentEntries.length > 0 && fonts) {
+                setProgress('正在加上浮水印...');
+                contentEntries.forEach(({ page }, index) => {
+                    if (!wmTargets.has(index + 1)) return;
+                    try {
+                        page.pushOperators(PDFLib.pushGraphicsState());
+                        drawWatermarkOnPage(page, wmConfig, fonts);
+                        page.pushOperators(PDFLib.popGraphicsState());
+                    } catch (wmError) {
+                        console.error('浮水印繪製失敗：', wmError);
+                    }
+                });
             }
 
             // --- 寫入書籤大綱（閱讀器左側的原生導覽）---
-            // 來源：目前右側成品的實際順序與最終標題（含目錄編輯器的修改）。
             if (addBookmarks && contentEntries.length > 0) {
-                progress.textContent = '正在寫入書籤大綱...';
+                setProgress('正在寫入書籤大綱...');
                 try {
-                    const bookmarkEntries = [];
+                    const bookmarkEntries = outlineEntries.map(entry => ({
+                        title: entry.title,
+                        level: entry.level || 0,
+                        page: entry.contentIndex >= 0 && contentEntries[entry.contentIndex]
+                            ? contentEntries[entry.contentIndex].page : null,
+                    }));
 
-                    // 與目錄頁共用同一份 outlineEntries：標題與階層都取自目錄的最終結果
-                    // （包含在目錄編輯器裡改過的標題），兩者永遠一致。
-                    for (const entry of outlineEntries) {
-                        bookmarkEntries.push({
-                            title: entry.title,
-                            level: entry.level || 0,
-                            page: entry.contentIndex >= 0 ? contentEntries[entry.contentIndex].page : null,
-                        });
+                    // 小節標題的目標頁指向該小節底下的第一頁，避免無效 dest 或空節點
+                    const usable = [];
+                    for (let i = 0; i < bookmarkEntries.length; i++) {
+                        const entry = bookmarkEntries[i];
+                        if (entry.page) {
+                            usable.push(entry);
+                        } else {
+                            const nextWithPage = bookmarkEntries.slice(i + 1).find(next => next.page);
+                            if (nextWithPage) usable.push({ ...entry, page: nextWithPage.page });
+                        }
                     }
-
-                    // 沒有目標頁的項目不能當書籤（跳不過去）；小節標題若底下沒有
-                    // 可用項目，留著只會變成點不動的空節點，所以一併移除。
-                    const usable = bookmarkEntries.filter((entry, index) => {
-                        if (entry.page) return true;
-                        return bookmarkEntries.slice(index + 1).some(next => next.page);
-                    });
                     if (usable.length > 0) {
                         const { PDFString, PDFHexString } = PDFLib;
                         const outlineRef = buildOutlineTree(newPdf, usable, PDFString, PDFHexString);
-                        newPdf.catalog.set(PDFName.of('Outlines'), outlineRef);
-                        newPdf.catalog.set(PDFName.of('PageMode'), PDFName.of('UseOutlines'));
+                        if (outlineRef) {
+                            newPdf.catalog.set(PDFName.of('Outlines'), outlineRef);
+                            newPdf.catalog.set(PDFName.of('PageMode'), PDFName.of('UseOutlines'));
+                        }
                     }
                 } catch (outlineError) {
                     console.error('寫入書籤大綱失敗：', outlineError);
@@ -3879,27 +4214,23 @@ window.onload = function() {
             }
 
             // --- 建立目錄超連結 ---
-            // 內容頁已經先合併完，目錄頁數也確定，所以連結目標＝目錄頁數＋內容頁序，
-            // 一定有對應的頁面（不再需要用「索引超界就跳過」來掩蓋位移）。
-            if (addToc && tocLinkData.length > 0) {
-                progress.textContent = '正在建立目錄超連結...';
+            if (tocPageCount > 0 && tocLinkData.length > 0) {
+                setProgress('正在建立目錄超連結...');
                 const allPages = newPdf.getPages();
 
                 for (const linkInfo of tocLinkData) {
+                    if (linkInfo.targetContentPageIndex < 0) continue;
                     const targetPageIndex = tocPageCount + linkInfo.targetContentPageIndex;
                     if (targetPageIndex >= allPages.length) continue;
                     const targetPage = allPages[targetPageIndex];
                     const rect = linkInfo.linkRect;
                     try {
-                        // 1) 先建立 annotation 並註冊，取得 PDFRef
                         const annotRef = newPdf.context.register(newPdf.context.obj({
                             Type: 'Annot', Subtype: 'Link',
                             Rect: [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height],
                             Border: [0, 0, 0], C: [0, 0, 1],
                             A: { S: 'GoTo', D: [targetPage.ref, 'Fit'] }
                         }));
-                        // 2) 用節點 API 掛上去：addAnnot 內部會 lookupMaybe 既有的 Annots 陣列，
-                        //    沒有就建立，直接 push 未註冊的物件或寫回 ref 都不保險。
                         if (typeof linkInfo.tocPage.node.addAnnot === 'function') {
                             linkInfo.tocPage.node.addAnnot(annotRef);
                         } else {
@@ -3916,81 +4247,37 @@ window.onload = function() {
                 }
             }
 
-            // --- 依小節拆成多檔（打包 ZIP 下載）---
-            // 放在所有單檔後處理之後：拆檔用的是同一組設定（裁切／統一尺寸／標記），
-            // 這樣「預覽看到的單檔」與「拆出來的檔案」內容才會一致。
-            if (splitConfig.enabled && contentEntries.length > 0) {
-                progress.textContent = '正在拆成多檔...';
-                const groups = groupPagesBySection(selectedPages);
-                const pad2s = (v) => String(v).padStart(2, '0');
-                const today2 = new Date();
-                const dateText = `${today2.getFullYear()}-${pad2s(today2.getMonth() + 1)}-${pad2s(today2.getDate())}`;
-                const names = buildSplitFileNames(groups, splitConfig, dateText);
-                const marksConfig = addMarks ? readMarksConfig() : [];
-                const zipped = [];
-                for (let i = 0; i < groups.length; i++) {
-                    progress.textContent = `正在產生第 ${i + 1}/${groups.length} 個檔案...`;
-                    try {
-                        const bytes = await buildSplitPdf(groups[i].items, {
-                            layoutConfig, marksConfig, splitIndex: i + 1, splitTotal: groups.length,
-                            dateText, customFont, asciiFont, cjkFont, cjkFontAvailable,
-                        });
-                        zipped.push({ name: names[i], data: bytes });
-                    } catch (splitError) {
-                        console.error(`產生「${names[i]}」失敗：`, splitError);
-                    }
-                }
-                if (zipped.length === 0) {
-                    showNotification('⚠️ 拆檔沒有產生任何檔案。', 'error');
-                } else {
-                    const zipBytes = buildZip(zipped);
-                    lastExportZip = zipBytes;
-                    const zipName = `重組後的PDF_${dateText}_${zipped.length}檔.zip`;
-                    downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
-                    showNotification(`✅ 已產生 ${zipped.length} 個檔案（ZIP）`, 'success');
-                }
-                finalPdfBytes = await newPdf.save();
-                progress.textContent = zipped.length > 0 ? '✅ 拆檔完成！' : '❌ 拆檔失敗';
-                progress.classList.add(zipped.length > 0 ? 'success' : 'error');
-                setTimeout(() => progress.classList.remove('active', 'success', 'error'), 5000);
-                return; // 拆檔模式下不再走預覽流程
-            }
-
-            const compressConfig = readCompressConfig();
             let compressStats = null;
             if (compressConfig) {
-                progress.textContent = '正在壓縮檔案大小...';
+                setProgress('正在壓縮檔案大小...');
                 compressStats = await optimizePdf(newPdf, compressConfig);
             }
 
-            progress.textContent = '正在儲存 PDF...';
+            setProgress('正在儲存 PDF...');
             
             let pdfBytes = await newPdf.save();
             finalPdfBytes = pdfBytes;
             
             const blob = new Blob([finalPdfBytes], { type: 'application/pdf' });
-            // 前一次預覽的 blob 要先釋放：對話框已經開啟時 showModal() 不會觸發 close，
-            // 舊 URL 就永遠沒人回收（連續生成會一份一份累積，每份都是一整本 PDF）。
             if (currentPreviewUrl) { URL.revokeObjectURL(currentPreviewUrl); currentPreviewUrl = null; }
             currentPreviewUrl = URL.createObjectURL(blob);
 
             document.getElementById('previewFrame').src = currentPreviewUrl;
             previewModal.showModal();
             
-            progress.textContent = '✅ 預覽生成成功！（' + formatBytes(pdfBytes.length) + '）';
+            setProgress('✅ 預覽生成成功！（' + formatBytes(pdfBytes.length) + '）', 'success', 5000);
             if (compressStats) {
                 showNotification(`🗜️ 已壓縮：合併 ${compressStats.merged} 個重複資源、移除 ${compressStats.removed} 個無用物件、重壓 ${compressStats.images} 張圖片，檔案 ${formatBytes(pdfBytes.length)}`, 'success');
             }
-            progress.classList.add('success');
-            setTimeout(() => progress.classList.remove('active', 'success'), 5000);
 
         } catch (error) {
             console.error('生成 PDF 時發生錯誤：', error);
             const errMsg = (error && error.message) ? error.message : String(error);
-            progress.textContent = '❌ 生成失敗：' + errMsg;
+            setProgress('❌ 生成失敗：' + errMsg, 'error', 8000);
             showNotification('❌ 生成失敗：' + errMsg, 'error');
-            progress.classList.add('active', 'error');
-            setTimeout(() => progress.classList.remove('active', 'error'), 8000);
+        } finally {
+            isGenerating = false;
+            if (generateBtn && !isLoadingFiles) generateBtn.disabled = false;
         }
     }
-};
+});

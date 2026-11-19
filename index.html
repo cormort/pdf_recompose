@@ -12,78 +12,6 @@
     <script src="./sortable.min.js"></script>
 
     <link rel="stylesheet" href="style.css">
-
-    <style>
-        /* --- 通知區域 --- */
-        #notification {
-            position: absolute;
-            top: 10px;
-            left: 10px;
-            right: 10px;
-            padding: 12px;
-            border-radius: 12px;
-            color: #fff;
-            font-weight: 500;
-            font-size: 13px;
-            box-shadow: 0 8px 20px rgba(0,0,0,.18);
-            text-align: center;
-            z-index: 2000;
-            opacity: 0;
-            transform: translateY(-20px);
-            transition: opacity 0.3s ease, transform 0.3s ease;
-            pointer-events: none; /* 讓它可以被點穿 */
-        }
-        #notification.show {
-            opacity: 1;
-            transform: translateY(0);
-        }
-        #notification.error {
-            background-color: var(--danger);
-        }
-        #notification.success {
-            background-color: var(--success);
-        }
-        #notification.info {
-            background-color: var(--primary);
-        }
-
-        /* --- 旋轉按鈕 --- */
-        .btn-rotate {
-            background: none;
-            border: none;
-            cursor: pointer;
-            font-size: 16px;
-            opacity: 0.6;
-            transition: opacity 0.2s;
-            padding: 4px;
-        }
-        .btn-rotate:hover {
-            opacity: 1;
-        }
-        .selected-page-item .page-actions {
-            display: flex; /* 讓旋轉和刪除按鈕並排 */
-            align-items: center;
-        }
-
-        /* --- 預覽 Modal --- */
-        .modal-content.large {
-            width: 90vw;
-            height: 90vh;
-            max-width: 1200px;
-        }
-        .preview-container {
-            flex-grow: 1; /* 佔滿剩餘空間 */
-            background: var(--default-100);
-            margin-bottom: 12px;
-            overflow: hidden;
-            border-radius: 12px;
-            border: 1px solid var(--default-200);
-        }
-        #previewFrame {
-            width: 100%;
-            height: 100%;
-        }
-    </style>
 <!-- Google tag (gtag.js) -->
 <script async src="https://www.googletagmanager.com/gtag/js?id=G-GHGBM401HN"></script>
 <script>
@@ -95,17 +23,16 @@
 </script>
 </head>
 <body>
+    <div id="notification" role="status" aria-live="polite"></div>
     <button type="button" class="sidebar-collapse-btn" onclick="try { localStorage.setItem('sidebarCollapsed', document.body.classList.toggle('sidebar-collapsed') ? '1' : '') } catch (e) {}" title="收合／展開側邊欄" aria-label="收合／展開側邊欄">☰</button>
     <script>try { if (localStorage.getItem('sidebarCollapsed')) document.body.classList.add('sidebar-collapsed') } catch (e) {}</script>
     <div class="sidebar">
         <h2>📄 PDF 頁面重組工具</h2>
-
-        <div id="notification" role="status" aria-live="polite"></div>
         
         <div class="upload-area" id="uploadArea">
             <p>📁 拖曳 PDF 檔案到這裡</p>
             <p class="upload-or">或</p>
-            <button class="btn btn-primary" onclick="document.getElementById('fileInput').click()">
+            <button type="button" class="btn btn-primary">
                 選擇檔案
             </button>
             <input type="file" id="fileInput" accept="application/pdf" multiple aria-label="選擇要重組的 PDF 檔案（可多選）">
@@ -114,13 +41,9 @@
         <div>
             <h2>已載入檔案</h2>
             <ul class="file-list" id="fileList"></ul>
-            <button class="btn btn-warning" id="clearFilesBtn" onclick="clearAllFiles()" style="margin-top: 10px;">
+            <button type="button" class="btn btn-warning" id="clearFilesBtn" onclick="clearAllFiles()" style="margin-top: 10px;">
                 🗑️ 清除所有檔案
             </button>
-        </div>
-
-        <div class="progress" id="progress" role="status" aria-live="polite">
-            <div>正在生成 PDF...</div>
         </div>
 
         <div class="note">
@@ -231,7 +154,7 @@
                         </div>
                     </div>
 
-                    <button onclick="resetPageNumberSettings()" class="toc-reset-btn">
+                    <button type="button" onclick="resetPageNumberSettings()" class="toc-reset-btn">
                         🔄 重設為預設值
                     </button>
                 </div>
@@ -317,7 +240,7 @@
                         </div>
                     </div>
 
-                    <button onclick="resetWatermarkSettings()" class="toc-reset-btn">
+                    <button type="button" onclick="resetWatermarkSettings()" class="toc-reset-btn">
                         🔄 重設為預設值
                     </button>
                 </div>
@@ -328,13 +251,13 @@
                     <input type="checkbox" id="enableSplitCheckbox">
                     <span>✂️ 依小節拆成多檔</span>
                 </label>
-                <p class="option-hint">每個小節各輸出一個 PDF；沒有小節時每頁一個檔。下載時會打包成一個 ZIP。</p>
+                <p class="option-hint">每個小節各輸出一個 PDF；沒有小節時整份為一個檔。下載時會打包成一個 ZIP。</p>
 
                 <div id="splitSettingsPanel" class="toc-settings" style="display: none;">
                     <div class="toc-settings-title">⚙️ 拆檔設定</div>
 
                     <div class="toc-settings-grid">
-                        <div class="toc-field toc-full">
+                        <div class="toc-field toc-field-full">
                             <label>檔名格式</label>
                             <div class="toc-input-row">
                                 <input type="text" id="splitNameFormat" class="toc-input toc-input-wide" value="{title}" maxlength="60">
@@ -353,7 +276,7 @@
                     <p class="option-hint">可用變數：<code>{n}</code> 編號、<code>{title}</code> 小節標題、<code>{total}</code> 總檔數、<code>{date}</code> 日期。
                     標題含 <code>/ \ : * ? " &lt; &gt; |</code> 等字元會自動替換。</p>
 
-                    <button onclick="resetSplitSettings()" class="toc-reset-btn">
+                    <button type="button" onclick="resetSplitSettings()" class="toc-reset-btn">
                         🔄 重設為預設值
                     </button>
                 </div>
@@ -426,7 +349,7 @@
                         </div>
                     </div>
 
-                    <button onclick="resetImpositionSettings()" class="toc-reset-btn">
+                    <button type="button" onclick="resetImpositionSettings()" class="toc-reset-btn">
                         🔄 重設為預設值
                     </button>
                 </div>
@@ -476,7 +399,7 @@
                         </div>
                     </div>
 
-                    <button onclick="resetLayoutSettings()" class="toc-reset-btn">
+                    <button type="button" onclick="resetLayoutSettings()" class="toc-reset-btn">
                         🔄 重設為預設值
                     </button>
                 </div>
@@ -557,13 +480,17 @@
                         </div>
                     </div>
                     
-                    <button onclick="resetTocSettings()" class="toc-reset-btn">
+                    <button type="button" onclick="resetTocSettings()" class="toc-reset-btn">
                         🔄 重設為預設值
                     </button>
                 </div>
             </div>
 
-            <button class="btn btn-success" id="generateBtn" onclick="generatePDF()">
+            <div class="progress" id="progress" role="status" aria-live="polite">
+                <div>正在生成 PDF...</div>
+            </div>
+
+            <button type="button" class="btn btn-success" id="generateBtn" onclick="generatePDF()">
                 生成新的 PDF
             </button>
         </div>
@@ -576,14 +503,14 @@
                 <span>📑 原始 PDF 頁面</span>
                 <div class="panel-controls">
                     <div class="toggle-group">
-                        <button id="listViewBtn" class="active" onclick="setViewMode('list')">清單</button>
-                        <button id="gridViewBtn" onclick="setViewMode('grid')">縮圖</button>                        
+                        <button type="button" id="listViewBtn" class="active" onclick="setViewMode('list')">清單</button>
+                        <button type="button" id="gridViewBtn" onclick="setViewMode('grid')">縮圖</button>                        
                     </div>
                     <div class="toggle-group" id="size-toggle">
-                        <button data-size="small" onclick="setThumbnailSize('small')">小</button>
-                        <button data-size="medium" onclick="setThumbnailSize('medium')">中</button>
-                        <button data-size="large" onclick="setThumbnailSize('large')">大</button>
-                        <button data-size="xlarge" onclick="setThumbnailSize('xlarge')">超大</button>
+                        <button type="button" data-size="small" onclick="setThumbnailSize('small')">小</button>
+                        <button type="button" data-size="medium" onclick="setThumbnailSize('medium')">中</button>
+                        <button type="button" data-size="large" onclick="setThumbnailSize('large')">大</button>
+                        <button type="button" data-size="xlarge" onclick="setThumbnailSize('xlarge')">超大</button>
                     </div>
                 </div>
             </div>
@@ -599,9 +526,9 @@
                     <option value="even">偶數頁 (2, 4, 6...)</option>
                     <option value="first">第一頁</option>
                     <option value="last">最後一頁</option>
-                    <option value="blank">空白頁 (無文字)</option>
+                    <option value="blank">空白頁</option>
                 </select>
-                <button class="btn-qs-action" onclick="applyQuickSelection()">
+                <button type="button" class="btn-qs-action" onclick="applyQuickSelection()">
                     ✅ 執行勾選
                 </button>
             </div>
@@ -616,10 +543,10 @@
                 </div>
                 
                 <div class="batch-btn-group">
-                    <button class="btn-batch btn-rotate-left" onclick="batchRotateSource(-90)" title="逆時針旋轉">↺ 左轉</button>
-                    <button class="btn-batch btn-rotate-right" onclick="batchRotateSource(90)" title="順時針旋轉">↻ 右轉</button>
-                    <button class="btn-batch btn-add" onclick="batchAddToTarget()">➕ 加入右側</button>
-                    <button class="btn-batch btn-delete" onclick="batchDeleteFromSource()">🗑️ 刪除</button>
+                    <button type="button" class="btn-batch btn-rotate-left" onclick="batchRotateSource(-90)" title="逆時針旋轉">↺ 左轉</button>
+                    <button type="button" class="btn-batch btn-rotate-right" onclick="batchRotateSource(90)" title="順時針旋轉">↻ 右轉</button>
+                    <button type="button" class="btn-batch btn-add" onclick="batchAddToTarget()">➕ 加入右側</button>
+                    <button type="button" class="btn-batch btn-delete" onclick="batchDeleteFromSource()">🗑️ 刪除</button>
                 </div>
             </div>
 
@@ -634,14 +561,14 @@
                 
                 <div class="panel-controls">
                     <div class="toggle-group">
-                        <button id="targetListViewBtn" onclick="setTargetViewMode('list')">清單</button>
-                        <button id="targetGridViewBtn" class="active" onclick="setTargetViewMode('grid')">縮圖</button>                        
+                        <button type="button" id="targetListViewBtn" class="active" onclick="setTargetViewMode('list')">清單</button>
+                        <button type="button" id="targetGridViewBtn" onclick="setTargetViewMode('grid')">縮圖</button>                        
                     </div>
                     <div class="toggle-group" id="target-size-toggle">
-                        <button data-size="small" onclick="setTargetThumbnailSize('small')">小</button>
-                        <button data-size="medium" onclick="setTargetThumbnailSize('medium')">中</button>
-                        <button data-size="large" onclick="setTargetThumbnailSize('large')">大</button>
-                        <button data-size="xlarge" onclick="setTargetThumbnailSize('xlarge')">超大</button>
+                        <button type="button" data-size="small" onclick="setTargetThumbnailSize('small')">小</button>
+                        <button type="button" data-size="medium" onclick="setTargetThumbnailSize('medium')">中</button>
+                        <button type="button" data-size="large" onclick="setTargetThumbnailSize('large')">大</button>
+                        <button type="button" data-size="xlarge" onclick="setTargetThumbnailSize('xlarge')">超大</button>
                     </div>
                 </div>
             </div>
@@ -654,9 +581,9 @@
                     <option value="even">偶數排序 (第 2, 4, 6...張)</option>
                     <option value="first">第一張</option>
                     <option value="last">最後一張</option>
-                    <option value="blank">空白頁 (無文字)</option>
+                    <option value="blank">空白頁</option>
                 </select>
-                <button class="btn-qs-action" onclick="applyTargetQuickSelection()">
+                <button type="button" class="btn-qs-action" onclick="applyTargetQuickSelection()">
                     ✅ 執行勾選
                 </button>
             </div>
@@ -671,25 +598,25 @@
                 
                 <div class="batch-btn-row">
                     <div class="batch-btn-group">
-                        <button class="btn-batch btn-rotate-left" onclick="batchRotateTarget(-90)" title="逆時針旋轉">↺ 左轉</button>
-                        <button class="btn-batch btn-rotate-right" onclick="batchRotateTarget(90)" title="順時針旋轉">↻ 右轉</button>
-                        <button class="btn-batch btn-delete" onclick="batchDeleteFromTarget()">🗑️ 刪除</button>
+                        <button type="button" class="btn-batch btn-rotate-left" onclick="batchRotateTarget(-90)" title="逆時針旋轉">↺ 左轉</button>
+                        <button type="button" class="btn-batch btn-rotate-right" onclick="batchRotateTarget(90)" title="順時針旋轉">↻ 右轉</button>
+                        <button type="button" class="btn-batch btn-delete" onclick="batchDeleteFromTarget()">🗑️ 刪除</button>
                     </div>
 
                     <div class="toolbar-separator"></div>
 
                     <div class="batch-btn-group">
-                        <button class="btn-panel-action btn-history" id="undoBtn" onclick="undo()" title="復原 (Ctrl+Z)" disabled>↶ 復原</button>
-                        <button class="btn-panel-action btn-history" id="redoBtn" onclick="redo()" title="重做 (Ctrl+Shift+Z)" disabled>↷ 重做</button>
+                        <button type="button" class="btn-panel-action btn-history" id="undoBtn" onclick="undo()" title="復原 (Ctrl+Z)" disabled>↶ 復原</button>
+                        <button type="button" class="btn-panel-action btn-history" id="redoBtn" onclick="redo()" title="重做 (Ctrl+Shift+Z)" disabled>↷ 重做</button>
                     </div>
 
                     <div class="toolbar-separator"></div>
 
                     <div class="batch-btn-group">
-                        <button class="btn-panel-action btn-add-section" onclick="addSectionDivider()">➕ 新增小節</button>
-                        <button class="btn-panel-action btn-add-section" onclick="insertBlankPage()" title="插在最後一個勾選的頁面之後；沒有勾選就加在最後">📄 插入空白頁</button>
-                        <button class="btn-panel-action btn-edit" onclick="openTocEditor()">✏️ 編輯目錄</button>
-                        <button class="btn-panel-action btn-clear" id="clearSelectedBtn" onclick="clearSelectedPages()">🗑️ 清空全部</button>
+                        <button type="button" class="btn-panel-action btn-add-section" onclick="addSectionDivider()">➕ 新增小節</button>
+                        <button type="button" class="btn-panel-action btn-add-section" onclick="insertBlankPage()" title="插在最後一個勾選的頁面之後；沒有勾選就加在最後">📄 插入空白頁</button>
+                        <button type="button" class="btn-panel-action btn-edit" onclick="openTocEditor()">✏️ 編輯目錄</button>
+                        <button type="button" class="btn-panel-action btn-clear" id="clearSelectedBtn" onclick="clearSelectedPages()">🗑️ 清空全部</button>
                     </div>
                 </div>
             </div>
@@ -702,13 +629,13 @@
         <p class="modal-hint">請在下方編輯目錄，一行代表一頁。完成後請確保總行數與選擇的頁數相同。<br>
         行首<strong>每 2 個空白代表縮一層</strong>（同時決定目錄頁縮排與書籤階層）。<br>
         想讓某個小節改用不同編號（例如附錄用羅馬數字）時，在該行行首加上標記：
-        <code>[roman-lower]</code>、<code>[roman-upper]</code>、<code>[chinese]</code>、
-        <code>[alpha-lower]</code>、<code>[alpha-upper]</code>；同一小節內會沿用，編號在每個小節重新起算。</p>
+        <code>[decimal]</code>、<code>[roman-lower]</code>、<code>[roman-upper]</code>、<code>[chinese]</code>、
+        <code>[alpha-lower]</code>、<code>[alpha-upper]</code>；同一小節內會沿用，遇到下一個小節會重設為預設數字，編號在每個小節重新起算。</p>
         <textarea id="tocTextarea"></textarea>
         <div class="modal-actions">
-            <button class="btn btn-aux" id="prefillTocBtn" onclick="prefillTocFromSource()">🔖 帶入來源書籤</button>
-            <button class="btn" onclick="closeTocEditor()">取消</button>
-            <button class="btn btn-primary" onclick="saveToc()">儲存變更</button>
+            <button type="button" class="btn btn-aux" id="prefillTocBtn" onclick="prefillTocFromSource()">🔖 帶入來源書籤</button>
+            <button type="button" class="btn" onclick="closeTocEditor()">取消</button>
+            <button type="button" class="btn btn-primary" onclick="saveToc()">儲存變更</button>
         </div>
     </dialog>
 
@@ -718,8 +645,8 @@
             <iframe id="previewFrame" frameborder="0"></iframe>
         </div>
         <div class="modal-actions">
-            <button class="btn" onclick="closePreview()">取消</button>
-            <button class="btn btn-success" id="downloadBtn" onclick="downloadGeneratedPDF()">
+            <button type="button" class="btn" onclick="closePreview()">取消</button>
+            <button type="button" class="btn btn-success" id="downloadBtn" onclick="downloadGeneratedPDF()">
                 下載 PDF
             </button>
         </div>
@@ -730,8 +657,8 @@
         <h3 id="askDialogTitle"></h3>
         <input type="text" id="askDialogInput" class="ask-input">
         <div class="modal-actions">
-            <button class="btn" id="askDialogCancel">取消</button>
-            <button class="btn btn-primary" id="askDialogOk">確定</button>
+            <button type="button" class="btn" id="askDialogCancel">取消</button>
+            <button type="button" class="btn btn-primary" id="askDialogOk">確定</button>
         </div>
     </dialog>
 
