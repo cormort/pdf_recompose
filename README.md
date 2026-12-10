@@ -107,6 +107,8 @@ npm test        # = node verify.mjs，需要 playwright
   頁面範圍（`2` 與 `1-2,3`）正確、文字留空時完全不蓋。
 *   壓縮：同一張圖用在 3 頁時無損模式會合併回一份、標準模式會再縮圖重壓（JPEG 與 Flate 圖都處理），
   壓縮後頁數、文字抽取與圖片繪出都正常。
+*   目錄編輯器：`[scheme]` 標記後的縮排仍是階層、結尾多一個換行可儲存、標題含控制字元（Tab、`\u0001`）仍可生成；
+  後面緊接另一個小節的空章節不列入產出的目錄；統一頁面尺寸後超連結範圍跟著內容縮放（含旋轉頁）。
 
 需要 playwright 時：`npm i -D playwright && npx playwright install chromium`，
 或指定既有安裝位置：`PW_MODULE=/path/to/playwright/index.js node verify.mjs`。

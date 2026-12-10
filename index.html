@@ -5,11 +5,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>PDF 頁面重組工具 (專業目錄版)</title>
     
-    <script src="./pdf.min.js"></script>
+    <!-- defer：約 1.6MB 的函式庫不再阻擋首次繪製；依序執行，且都在 DOMContentLoaded 之前跑完 -->
+    <script defer src="./pdf.min.js"></script>
 
-    <script src="./pdf-lib.min.js"></script>
-    <script src="./fontkit.umd.min.js"></script>
-    <script src="./sortable.min.js"></script>
+    <script defer src="./pdf-lib.min.js"></script>
+    <script defer src="./fontkit.umd.min.js"></script>
+    <script defer src="./sortable.min.js"></script>
 
     <link rel="stylesheet" href="style.css">
 <!-- Google tag (gtag.js) -->
@@ -662,6 +663,6 @@
         </div>
     </dialog>
 
-    <script src="script.js"></script>
+    <script defer src="script.js"></script>
 </body>
 </html>

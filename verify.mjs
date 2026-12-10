@@ -2205,6 +2205,126 @@ const tocSubText = (await readPageTexts(pageR, tocSubB64))[0].join('');
 check(plainSmallBytes < 50_000, '純合併不需中文字型時輸出精簡（< 50KB）', `${plainSmallBytes} bytes`);
 check(tocSubBytes < 200_000 && /目錄/.test(tocSubText), '啟用中文目錄時字型已子集化（< 200KB）且中文可正常抽取', `${tocSubBytes} bytes`);
 
+// ── 25. 第二輪 review 修正的回歸守門 ──
+const saveTocR = async (text) => {
+    await pageR.evaluate(() => { const m = document.getElementById('previewModal'); if (m.open) m.close(); openTocEditor(); });
+    await pageR.fill('#tocTextarea', text);
+    await pageR.click('button:has-text("儲存變更")');
+    await pageR.waitForTimeout(100);
+};
+const enableTocR = () => pageR.evaluate(() => {
+    const toc = document.getElementById('addTocCheckbox'); toc.checked = true; toc.dispatchEvent(new Event('change', { bubbles: true }));
+});
+
+// 25.1 [scheme] 標記後面的縮排是階層，不能被標記一起吃掉；重開編輯器要原樣帶回
+await loadAndAddR(fixtureA);
+await saveTocR('A\n[roman-lower]   B\nC');
+const schemeIndent = await pageR.evaluate(() => getTocSnapshot()[1]);
+await pageR.evaluate(() => openTocEditor());
+const schemeReopen = await pageR.inputValue('#tocTextarea');
+await pageR.evaluate(() => closeTocEditor());
+check(schemeIndent.level === 1 && schemeIndent.title === 'B' && schemeReopen === 'A\n[roman-lower]   B\nC',
+    '[scheme] 標記後的縮排保留成階層，且能來回', JSON.stringify({ schemeIndent, schemeReopen }));
+
+// 25.2 結尾多出的空行（貼上常見）不算行數
+await saveTocR('X1\nX2\nX3\n');
+const trailingTitles = await pageR.evaluate(() => getTocSnapshot().map(s => s.title).join(','));
+check(trailingTitles === 'X1,X2,X3', '目錄編輯器結尾多一個換行仍可儲存', trailingTitles);
+
+// 25.3 標題含控制字元（貼上的 Tab、壞 PDF 抽出的 \u0001）不能讓整份生成失敗
+await saveTocR('A\u0001b\nB\tc\nC');
+await enableTocR();
+await genPreviewR();
+check(/預覽生成成功/.test(await pageR.textContent('#progress')), '目錄標題含控制字元仍可生成', (await pageR.textContent('#progress')).trim());
+
+// 25.4 後面緊接另一個小節的空章節：畫面標「不列入目錄」，產出的目錄也不能有它
+await loadAndAddR(fixtureA);
+for (const [title, at] of [['EMPTYSEC', 0], ['REALSEC', 1]]) {
+    await pageR.evaluate(() => { addSectionDivider(); });
+    await pageR.waitForSelector('#askDialog[open]', { timeout: 5000 });
+    await pageR.fill('#askDialogInput', title);
+    await pageR.click('#askDialogOk');
+    await pageR.waitForTimeout(100);
+    await pageR.evaluate((i) => window.moveLastItemTo(i), at);
+}
+const emptyMarked = await pageR.$$eval('.selected-divider-item.empty-section', els => els.map(e => e.textContent).join());
+await enableTocR();
+const emptySecText = (await readPageTexts(pageR, await genPreviewR()))[0].join(' ');
+check(/EMPTYSEC/.test(emptyMarked) && /REALSEC/.test(emptySecText) && !/EMPTYSEC/.test(emptySecText),
+    '中間的空章節不列入產出的目錄（與畫面標示一致）', emptySecText.slice(0, 80));
+
+// 25.5 統一頁面尺寸後，頁面上的超連結範圍要跟著內容縮放搬移（含旋轉頁）
+const linkDoc = await PDFDocument.create();
+const linkFont = await linkDoc.embedFont(StandardFonts.Helvetica);
+for (let i = 0; i < 2; i++) {
+    const p = linkDoc.addPage([595, 842]);
+    p.drawText('LINKTEXT', { x: 60, y: 760, size: 18, font: linkFont });
+    p.node.set(PDFName.of('Annots'), linkDoc.context.obj([linkDoc.context.register(linkDoc.context.obj({
+        Type: 'Annot', Subtype: 'Link', Rect: [55, 755, 160, 780], Border: [0, 0, 0],
+        A: { S: 'URI', URI: PDFString.of('https://example.com/') },
+    }))]));
+}
+const linkFile = join(await mkdtemp(join(tmpdir(), 'pdfrec-link-')), 'link.pdf');
+await writeFile(linkFile, await linkDoc.save());
+await loadAndAddR(linkFile);
+await pageR.evaluate(() => {
+    toggleTargetCheck(1); batchRotateTarget(90);
+    const layout = document.getElementById('enableLayoutCheckbox'); layout.checked = true; layout.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('layoutFitSelect').value = 'original';
+    document.getElementById('uniformSizeSelect').value = 'a5';
+});
+const linkHits = await pageR.evaluate(async (data64) => {
+    const bin = atob(data64); const data = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) data[i] = bin.charCodeAt(i);
+    const doc = await window.pdfjsLib.getDocument({ data }).promise;
+    const out = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+        const pg = await doc.getPage(i);
+        const [a] = await pg.getAnnotations();
+        const t = (await pg.getTextContent()).items.find(x => x.str === 'LINKTEXT');
+        // 從文字起點往字裡面挪一點（沿文字方向），必須落在連結範圍內
+        const m = t.transform, px = m[4] + m[0] * 2 + m[2] * 0.3, py = m[5] + m[1] * 2 + m[3] * 0.3;
+        out.push(!!a && px >= a.rect[0] && px <= a.rect[2] && py >= a.rect[1] && py <= a.rect[3]);
+    }
+    await doc.destroy();
+    return out;
+}, await genPreviewR());
+check(linkHits.length === 2 && linkHits.every(Boolean), '統一尺寸後超連結範圍仍蓋在文字上（直式＋旋轉頁）', JSON.stringify(linkHits));
+
+// 25.6 來源頁有內部超連結：不能把被連到的頁整頁帶進輸出（孤兒頁），連結要對到輸出裡的頁
+const countPageObjects = async (b64) => {
+    const doc = await PDFDocument.load(Buffer.from(b64, 'base64'));
+    const leaves = doc.context.enumerateIndirectObjects().filter(([, o]) => o instanceof globalThis.PDFLib.PDFPageLeaf).length;
+    return { doc, leaves };
+};
+const navDoc = await PDFDocument.create();
+const navFont = await navDoc.embedFont(StandardFonts.Helvetica);
+const navPages = [1, 2, 3, 4].map(n => { const p = navDoc.addPage([595, 842]); p.drawText(`NAV-${n}`, { x: 60, y: 780, size: 18, font: navFont }); return p; });
+navPages[0].node.set(PDFName.of('Annots'), navDoc.context.obj([1, 2, 3].map(t => navDoc.context.register(navDoc.context.obj({
+    Type: 'Annot', Subtype: 'Link', Rect: [60, 700 - t * 20, 200, 712 - t * 20], Border: [0, 0, 0], Dest: [navPages[t].ref, 'Fit'],
+})))));
+const navFile = join(await mkdtemp(join(tmpdir(), 'pdfrec-nav-')), 'nav.pdf');
+await writeFile(navFile, await navDoc.save());
+await resetPageR();
+await pageR.setInputFiles('#fileInput', [navFile], { timeout: 20000 });
+await pageR.waitForFunction(() => /載入完成|累計/.test(document.getElementById('progress').textContent), null, { timeout: 120000 });
+await pageR.evaluate(() => { toggleSourceCheck(0, 0, {}); toggleSourceCheck(0, 2, {}); batchAddToTarget(); });
+const nav = await countPageObjects(await genPreviewR());
+const navOut = nav.doc.getPages();
+const navLinks = (navOut[0].node.lookup(PDFName.of('Annots'))?.asArray() || []).map(r => nav.doc.context.lookup(r).lookup(PDFName.of('Dest')).get(0));
+check(nav.leaves === 2 && navLinks.length === 1 && navLinks[0] === navOut[1].ref,
+    '內部超連結不會把沒選的頁帶進輸出，且指向輸出中的對應頁', `pageObjects=${nav.leaves} links=${navLinks.length}`);
+
+// 25.7 拼版後被移除的原頁面不能留在檔案裡（沒開壓縮也一樣）
+await loadAndAddR(fixtureMark6);
+await pageR.evaluate(() => {
+    const imp = document.getElementById('enableImpositionCheckbox'); imp.checked = true; imp.dispatchEvent(new Event('change', { bubbles: true }));
+    document.getElementById('impositionSaddleCheckbox').checked = false;
+    document.getElementById('impositionNUpSelect').value = '2';
+});
+const impLeaves = (await countPageObjects(await genPreviewR())).leaves;
+check(impLeaves === 3, '2-up 拼版輸出只剩 3 張紙的頁面物件（原頁面已清掉）', `pageObjects=${impLeaves}`);
+
 check(errorsR.length === 0, '修正回歸測試全程無 pageerror／console error', errorsR.slice(0, 3).join(' | '));
 
 await browser.close();
