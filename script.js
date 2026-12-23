@@ -80,6 +80,7 @@ document.addEventListener('DOMContentLoaded', function() {
     let sessionSaveInFlight = false;
     let sessionSavePending = false;
     let sessionEnabled = true;
+    let sessionSizeWarned = false;
     let lastExportZip = null;   // 最近一次拆檔產生的 ZIP（供測試取用）
     let sessionDirty = false;   // 有沒有「還沒寫進去的變更」
     let sessionSavePromise = null; // 進行中的寫入（清空工作階段時要等它結束）
@@ -335,7 +336,7 @@ document.addEventListener('DOMContentLoaded', function() {
     window.addEventListener('beforeunload', () => {
         // 只在「有還沒寫進去的變更」時才補寫。否則每次關頁都會發一個非同步寫入，
         // 可能在別的操作（例如清掉工作階段）之後才落地，把狀態蓋回去。
-        if (sessionEnabled && sessionDirty && pdfFiles.length > 0) flushSessionSave();
+        if (sessionEnabled && sessionDirty) flushSessionSave();
     });
 
     // 目錄設定面板切換（目錄頁才需要字型設定；純書籤不需要）
@@ -742,7 +743,16 @@ document.addEventListener('DOMContentLoaded', function() {
             try {
                 setProgress(`⏳ 正在載入檔案 ${fileIdx + 1}/${files.length}...`);
                 const arrayBuffer = await file.arrayBuffer();
-                const pdf = await pdfjsLib.getDocument({ data: arrayBuffer, isEvalSupported: false }).promise;
+                // cMapUrl：沒有內嵌字型的中文 PDF（常見於公文）要靠 CMap 才讀得到字，否則整頁會被當成空白
+                const pdf = await pdfjsLib.getDocument({
+                    data: arrayBuffer, isEvalSupported: false, cMapUrl: './cmaps/', cMapPacked: true,
+                }).promise;
+                // pdf.js 看得到加密檔的內容，但 pdf-lib 不會解密，產出會是一片空白，所以在載入時就擋下
+                const meta = await pdf.getMetadata().catch(() => null);
+                if (meta && meta.info && meta.info.EncryptFilterName) {
+                    await pdf.destroy();
+                    throw new Error('檔案有加密保護，請改用未加密的版本');
+                }
                 setProgress(`⏳ 正在載入「${file.name}」(${pdf.numPages} 頁)...`);
                 
                 // 並行渲染縮圖（限制同時 4 個 worker，避免大檔案卡死 UI）
@@ -759,7 +769,11 @@ document.addEventListener('DOMContentLoaded', function() {
                             const viewport = page.getViewport({ scale: 0.5 });
                             canvas.width = viewport.width;
                             canvas.height = viewport.height;
-                            await page.render({ canvasContext: context, viewport: viewport }).promise;
+                            // display 模式每畫一段就等一個動畫幀：慢，而且分頁切到背景就完全停住。
+                            // print 模式不等，但會略過沒設「列印」旗標（bit 3）的註解，有這種註解的頁才用 display。
+                            const annots = await page.getAnnotations().catch(() => []);
+                            const intent = annots.every(a => a.subtype === 'Link' || (a.annotationFlags & 4)) ? 'print' : 'display';
+                            await page.render({ canvasContext: context, viewport: viewport, intent }).promise;
                             const info = await extractPageInfo(page, i);
                             // 量內容邊界要在縮圖編碼之前，直接透過 pdf.js 轉回未旋轉頁面座標
                             const viewAt1 = page.getViewport({ scale: 1 });
@@ -826,8 +840,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 loadedCount++;
             } catch (error) {
                 console.error(`處理檔案 "${file.name}" 失敗:`, error);
-                failedFiles.push(file.name);
-                showNotification(`處理檔案 "${file.name}" 失敗，檔案可能已損毀。`, 'error');
+                const reason = error.name === 'PasswordException' ? '需要密碼才能開啟'
+                    : (/加密/.test(error.message) ? error.message : '檔案可能已損毀');
+                failedFiles.push(`${file.name}（${reason}）`);
             }
         }
         fileInput.value = ''; // 允許再次選取同一個檔案
@@ -1282,25 +1297,65 @@ document.addEventListener('DOMContentLoaded', function() {
     // 作法：載入來源後先把目的地的頁面參照換成頁碼索引（複製時就不會被帶進來），
     // 合併完再對回輸出裡的頁；目標頁沒被選進來的連結直接移除。
     // ------------------------------------------------------
-    function linkDest(annot) {
+    // 回傳目的地放在哪個物件的哪個 key（/A 的 /D，或註解自己的 /Dest）
+    function linkDestSlot(annot) {
         const { PDFName, PDFDict } = PDFLib;
         if (!(annot instanceof PDFDict)) return null;
         const action = annot.lookup(PDFName.of('A'));
         if (action instanceof PDFDict) {
-            return action.lookup(PDFName.of('S')) === PDFName.of('GoTo') ? action.lookup(PDFName.of('D')) : null;
+            return action.lookup(PDFName.of('S')) === PDFName.of('GoTo') ? { dict: action, key: PDFName.of('D') } : null;
         }
-        return annot.lookup(PDFName.of('Dest'));
+        return { dict: annot, key: PDFName.of('Dest') };
+    }
+
+    function linkDest(annot) {
+        const slot = linkDestSlot(annot);
+        return slot && slot.dict.lookup(slot.key);
+    }
+
+    // 具名目的地（/Names 樹、或舊式的 /Dests）：名稱 → 目的地陣列
+    function readNamedDests(doc) {
+        const { PDFName, PDFDict, PDFArray } = PDFLib;
+        const dests = new Map();
+        const add = (key, value) => {
+            if (value instanceof PDFDict) value = value.lookup(PDFName.of('D'));
+            if (key && key.decodeText && value instanceof PDFArray) dests.set(key.decodeText(), value);
+        };
+        const old = doc.catalog.lookup(PDFName.of('Dests'));
+        if (old instanceof PDFDict) for (const key of old.keys()) add(key, old.lookup(key));
+        const names = doc.catalog.lookup(PDFName.of('Names'));
+        const pending = [names instanceof PDFDict ? names.lookup(PDFName.of('Dests')) : null];
+        const seen = new Set(); // 壞檔的 Kids 可能繞成圈
+        while (pending.length > 0) {
+            const node = pending.pop();
+            if (!(node instanceof PDFDict) || seen.has(node)) continue;
+            seen.add(node);
+            const kids = node.lookup(PDFName.of('Kids'));
+            const pairs = node.lookup(PDFName.of('Names'));
+            if (kids instanceof PDFArray) for (let i = 0; i < kids.size(); i++) pending.push(kids.lookup(i));
+            if (pairs instanceof PDFArray) for (let i = 0; i + 1 < pairs.size(); i += 2) add(pairs.lookup(i), pairs.lookup(i + 1));
+        }
+        return dests;
     }
 
     function detachPageDests(doc) {
         const { PDFArray, PDFRef, PDFNumber } = PDFLib;
         const pages = doc.getPages();
         const indexByRef = new Map(pages.map((p, i) => [p.ref, i]));
+        let named = null; // 有連結用到具名目的地才去讀
         for (const page of pages) {
             const annots = page.node.Annots();
             if (!annots) continue;
             for (let i = 0; i < annots.size(); i++) {
-                const dest = linkDest(annots.lookup(i));
+                const slot = linkDestSlot(annots.lookup(i));
+                let dest = slot && slot.dict.lookup(slot.key);
+                if (dest && dest.decodeText) { // 名稱留在來源的 catalog，不會跟著頁面複製，先展開成陣列
+                    named = named || readNamedDests(doc);
+                    const target = named.get(dest.decodeText());
+                    if (!target) continue;
+                    dest = target.clone();
+                    slot.dict.set(slot.key, dest);
+                }
                 if (!(dest instanceof PDFArray) || !(dest.get(0) instanceof PDFRef)) continue;
                 const index = indexByRef.get(dest.get(0));
                 dest.set(0, PDFNumber.of(index === undefined ? -1 : index));
@@ -1329,16 +1384,73 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
-    // 生成時每份來源只載入一次（同一次生成內共用快取）
-    async function loadSourcePdf(fileIndex, cache) {
-        if (!cache.has(fileIndex)) {
-            const doc = await PDFLib.PDFDocument.load(await pdfFiles[fileIndex].file.arrayBuffer(), {
-                ignoreEncryption: true, updateMetadata: false, throwOnInvalidObject: false,
+    // 生成時每份來源只解析一次。以 File 當 key：索引在生成途中會因為使用者移除檔案而位移
+    async function loadSourcePdf(file, cache) {
+        if (!cache.has(file)) {
+            const doc = await PDFLib.PDFDocument.load(await file.arrayBuffer(), {
+                updateMetadata: false, throwOnInvalidObject: false,
             });
             detachPageDests(doc);
-            cache.set(fileIndex, doc);
+            cache.set(file, doc);
         }
-        return cache.get(fileIndex);
+        return cache.get(file);
+    }
+
+    // 把來源的一頁複製到 out 並套上使用者旋轉。同一份來源共用一個 copier，字型／圖片才只會複製一次
+    //（每頁各自 out.copyPages 的話，200 頁共用的字型會在輸出裡出現 200 份）。
+    // copiers 的範圍是「一份輸出」，每產生一個檔案就要給新的 Map。
+    async function copySourcePage(out, item, file, docCache, copiers) {
+        const { PDFObjectCopier, PDFPage, PDFName, PDFDict, PDFArray, degrees } = PDFLib;
+        const source = await loadSourcePdf(file, docCache);
+        if (item.pageNum < 1 || item.pageNum > source.getPageCount()) throw new Error('頁碼超出範圍');
+
+        // 同一頁被選兩次時換一個 copier：共用的話兩頁會是同一批註解物件，縮放與連結改寫會重複套用
+        if (!copiers.has(file)) copiers.set(file, []);
+        const pool = copiers.get(file);
+        let slot = pool.find(s => !s.used.has(item.pageNum));
+        if (!slot) {
+            slot = { copier: PDFObjectCopier.for(source.context, out.context), used: new Set() };
+            pool.push(slot);
+        }
+        slot.used.add(item.pageNum);
+        let node;
+        try {
+            node = slot.copier.copy(source.getPage(item.pageNum - 1).node);
+        } catch (copyError) {
+            pool.splice(pool.indexOf(slot), 1); // 複製到一半的物件不能留給後面的頁共用
+            throw copyError;
+        }
+
+        // pdf-lib 畫標記、浮水印時會就地修改這幾層，所以每頁一份；裡面指到的字型、圖片仍然共用
+        const own = (dict, key) => {
+            const value = dict.lookup(PDFName.of(key));
+            if (!(value instanceof PDFDict || value instanceof PDFArray)) return null;
+            const copy = value.clone(out.context);
+            dict.set(PDFName.of(key), copy);
+            return copy;
+        };
+        own(node, 'Contents');
+        const resources = own(node, 'Resources');
+        if (resources) { own(resources, 'Font'); own(resources, 'ExtGState'); }
+
+        const page = out.addPage(PDFPage.of(node, out.context.register(node), out));
+        page.setRotation(degrees(((page.getRotation().angle + (item.rotation || 0)) % 360 + 360) % 360));
+        return page;
+    }
+
+    // PDF 不看 JPEG 的 EXIF 方向，瀏覽器解碼時卻會套用，手機照片重壓後會被轉向壓扁。
+    // createImageBitmap 的 imageOrientation: 'none' 在 Chromium 實測無效，所以直接拿掉 APP1 區段。
+    // 回傳可以直接餵給 Blob 的片段陣列。
+    function stripExif(bytes) {
+        const parts = [bytes.subarray(0, 2)];
+        let i = 2;
+        while (i + 4 <= bytes.length && bytes[i] === 0xFF && bytes[i + 1] !== 0xDA) { // 0xDA 之後是影像資料
+            const end = i + 2 + ((bytes[i + 2] << 8) | bytes[i + 3]);
+            if (bytes[i + 1] !== 0xE1) parts.push(bytes.subarray(i, end));
+            i = end;
+        }
+        parts.push(bytes.subarray(i));
+        return parts;
     }
 
     // 只處理最常見、能安全還原像素的格式：8-bit 灰階／RGB 的 JPEG 或無 predictor 的 Flate。
@@ -1371,7 +1483,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         let source;
         if (filter === 'DCTDecode') {
-            source = new Blob([contents], { type: 'image/jpeg' });
+            source = new Blob(stripExif(contents), { type: 'image/jpeg' });
         } else if (filter === 'FlateDecode' || filter === 'None') {
             const parms = get('DecodeParms');
             const predictor = parms instanceof PDFDict && parms.get(PDFName.of('Predictor'));
@@ -1519,6 +1631,8 @@ document.addEventListener('DOMContentLoaded', function() {
         if (page.node.Contents()) {
             try {
                 const ctx = page.doc.context;
+                // 多數 PDF 的 Contents 是單一 stream；wrapContentStreams 只認陣列，不先轉就會默默不縮放
+                page.node.normalize();
                 const startStream = PDFLib.PDFContentStream.of(ctx.obj({}), [pushGs(), matrix]);
                 const endStream = PDFLib.PDFContentStream.of(ctx.obj({}), [popGs()]);
                 page.node.wrapContentStreams(ctx.register(startStream), ctx.register(endStream));
@@ -1628,6 +1742,13 @@ document.addEventListener('DOMContentLoaded', function() {
         }, 100);
     }
 
+    // 本地日期（toISOString 是 UTC，台灣早上 8 點前會變成前一天）
+    function todayText() {
+        const d = new Date();
+        const pad2 = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    }
+
     // 檔名不能含路徑分隔字元；Windows／macOS 的保留字也一併換掉
     function sanitizeFileName(name) {
         return String(name || '')
@@ -1683,12 +1804,9 @@ document.addEventListener('DOMContentLoaded', function() {
         return groups.map((group, index) => {
             const n = String(index + 1).padStart(config.padWidth, '0');
             const title = group.title || `第${n}部分`;
-            let name = config.format
-                .replace(/\{n\}/g, n)
-                .replace(/\{title\}/g, title)
-                .replace(/\{total\}/g, String(total))
-                .replace(/\{date\}/g, dateText);
-            name = sanitizeFileName(name);
+            const values = { n, title, total, date: dateText };
+            // 一次換完：標題裡的 $& 或 {total} 才會原樣保留
+            let name = sanitizeFileName(config.format.replace(/\{(n|title|total|date)\}/g, (match, key) => values[key]));
             if (!/\.pdf$/i.test(name)) name += '.pdf';
             // 同名時補流水號，避免覆蓋
             let candidate = name;
@@ -1707,8 +1825,9 @@ document.addEventListener('DOMContentLoaded', function() {
     // 那些是「整份文件」層級的東西，逐檔重複產生反而奇怪。
     async function buildSplitPdf(sectionItems, deps) {
         const { PDFDocument, rgb, degrees } = PDFLib;
-        const { layoutConfig, marksConfig, wmConfig, wmRangeSpec, compressConfig, splitIndex, splitTotal, dateText, pdfLibDocCache } = deps;
+        const { pdfFiles, skipped, layoutConfig, marksConfig, wmConfig, wmRangeSpec, compressConfig, splitIndex, splitTotal, dateText, pdfLibDocCache } = deps;
         const out = await PDFDocument.create();
+        const copiers = new Map();
         const entries = [];
         let currentScheme = null;
 
@@ -1719,14 +1838,8 @@ document.addEventListener('DOMContentLoaded', function() {
                 entries.push({ item, page: addBlankPdfPage(out, prev && prev.page, item.rotation), restartKey: 's', scheme: currentScheme });
                 continue;
             }
-            const sourceFile = pdfFiles[item.fileIndex];
-            if (!sourceFile || !sourceFile.file || !item.pageNum) continue;
             try {
-                const sourcePdf = await loadSourcePdf(item.fileIndex, pdfLibDocCache);
-                if (item.pageNum < 1 || item.pageNum > sourcePdf.getPageCount()) continue;
-                const [copied] = await out.copyPages(sourcePdf, [item.pageNum - 1]);
-                const page = out.addPage(copied);
-                page.setRotation(degrees(((copied.getRotation().angle + (item.rotation || 0)) % 360 + 360) % 360));
+                const page = await copySourcePage(out, item, pdfFiles[item.fileIndex].file, pdfLibDocCache, copiers);
                 if (layoutConfig.fit !== 'original') applyCropBox(page, item, layoutConfig);
                 if (layoutConfig.targetSize) {
                     scalePageToSize(page, layoutConfig.targetSize, PDFLib.concatTransformationMatrix,
@@ -1734,9 +1847,11 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
                 entries.push({ item, page, restartKey: 's', scheme: currentScheme });
             } catch (error) {
-                console.error(`拆檔時處理「${sourceFile.name}」第 ${item.pageNum} 頁失敗：`, error);
+                console.error(`拆檔時處理「${item.fileName}」第 ${item.pageNum} 頁失敗：`, error);
+                skipped.push(`${item.fileName} 第 ${item.pageNum} 頁`);
             }
         }
+        if (entries.length === 0) throw new Error('沒有任何頁面可以輸出');
 
         reattachPageDests(entries);
         const pageLabels = computePageLabels(entries);
@@ -1920,10 +2035,7 @@ document.addEventListener('DOMContentLoaded', function() {
         if (config.sheetSize) {
             [sw, sh] = config.sheetSize;
         } else if (first) {
-            const fsz = first.getSize();
-            const frot = ((first.getRotation().angle % 360) + 360) % 360;
-            sw = (frot === 90 || frot === 270) ? fsz.height : fsz.width;
-            sh = (frot === 90 || frot === 270) ? fsz.width : fsz.height;
+            [sw, sh] = visibleSize(first);
         }
         // 2-up / 6-up / 騎馬釘（欄數 > 列數）自動使用橫向紙張，避免把兩張直式頁面硬擠進直式紙
         if (cols > rows && sw < sh) {
@@ -1932,6 +2044,19 @@ document.addEventListener('DOMContentLoaded', function() {
         const cellW = sw / cols;
         const cellH = sh / rows;
         const faceCount = slots.length / cellsPerSide;
+
+        // 一次嵌入全部頁面，共用的字型／圖片才不會每頁各複製一份。
+        // 範圍明確給 CropBox：預設是從 (0,0) 起算的 MediaBox 大小，裁過白邊或原點不在 (0,0) 的頁會整個偏出格子。
+        // 沒有內容流的頁（插入的空白頁）embedPage 會在存檔時才失敗，直接留白格。
+        const drawable = copied.filter(page => {
+            const { width, height } = page.getCropBox();
+            return width > 0 && height > 0 && page.node.Contents();
+        });
+        const embeddedPages = await pdfDoc.embedPages(drawable, drawable.map(page => {
+            const { x, y, width, height } = page.getCropBox();
+            return { left: x, bottom: y, right: x + width, top: y + height };
+        }));
+        const embeddedByPage = new Map(drawable.map((page, i) => [page, embeddedPages[i]]));
 
         for (let f = 0; f < faceCount; f++) {
             const sheet = pdfDoc.addPage([sw, sh]);
@@ -1959,13 +2084,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (entry.sheetIndex === undefined) entry.sheetIndex = sheetEntries.length;
 
                 const sourcePage = copied[entryIndex];
-                if (!sourcePage || typeof sourcePage.getSize !== 'function') continue;
+                const embedded = embeddedByPage.get(sourcePage);
+                if (!embedded) continue;
                 const rot = ((sourcePage.getRotation().angle % 360) + 360) % 360;
-                const size = sourcePage.getSize();
-                if (!(size.width > 0 && size.height > 0)) continue;
-                // 插入的空白頁沒有內容流，embedPage 會在存檔時才失敗；直接留白格
-                if (!sourcePage.node.Contents()) continue;
-                const embedded = await pdfDoc.embedPage(sourcePage);
                 const origW = embedded.width, origH = embedded.height;
                 const visW = (rot === 90 || rot === 270) ? origH : origW;
                 const visH = (rot === 90 || rot === 270) ? origW : origH;
@@ -2392,13 +2513,18 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // 立即寫入（測試與 beforeunload 用）。成功回傳 true。
     async function flushSessionSave() {
-        if (!sessionEnabled || pdfFiles.length === 0) return false;
+        if (!sessionEnabled) return false;
+        if (pdfFiles.length === 0) { // 檔案都移除了：舊內容不能留在磁碟上，下次也不該再問要不要還原
+            sessionDirty = false;
+            await idbDelete(SESSION_KEY).catch(() => {});
+            return false;
+        }
         try {
             // 先用 File.size 判斷：超過上限就不必把整份檔案讀進記憶體（還會被快取住）才放棄
             const totalBytes = pdfFiles.reduce((n, f) => n + ((f && f.file && f.file.size) || 0), 0);
             if (totalBytes > SESSION_MAX_DOC_BYTES) {
-                sessionEnabled = false; // 太大，之後不再嘗試
-                showNotification('⚠️ 檔案較大，已停止自動保存工作階段（不影響操作）', 'info');
+                if (!sessionSizeWarned) showNotification('⚠️ 檔案較大，已停止自動保存工作階段（不影響操作）', 'info');
+                sessionSizeWarned = true; // 只提醒一次；移除大檔後會自動恢復保存
                 return false;
             }
             const payload = await buildSessionPayload();
@@ -3468,10 +3594,15 @@ document.addEventListener('DOMContentLoaded', function() {
         }, { renderSource: false, renderFiles: false });
     }
 
+    // 實際看得到的尺寸：CropBox 再套上 /Rotate
+    function visibleSize(page) {
+        const { width, height } = page.getCropBox();
+        return page.getRotation().angle % 180 === 0 ? [width, height] : [height, width];
+    }
+
     // 空白頁的尺寸跟前一頁一樣，沒有前一頁就用 A4
     function addBlankPdfPage(doc, prevPage, rotation) {
-        const size = prevPage ? [prevPage.getWidth(), prevPage.getHeight()] : [595.28, 841.89];
-        const page = doc.addPage(size);
+        const page = doc.addPage(prevPage ? visibleSize(prevPage) : [595.28, 841.89]);
         page.setRotation(PDFLib.degrees(rotation || 0));
         return page;
     }
@@ -3619,34 +3750,11 @@ document.addEventListener('DOMContentLoaded', function() {
         }
 
         const blob = new Blob([finalPdfBytes], { type: 'application/pdf' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.style.display = 'none';
-
-        const defaultFileName = '重組後的PDF_' + new Date().toISOString().slice(0, 10) + '.pdf';
-        let finalFileName = await askText("請確認檔案名稱：", defaultFileName);
-
-        if (finalFileName === null) {
-            URL.revokeObjectURL(url);
-            return;
-        }
-        if (finalFileName.trim() === "") {
-            finalFileName = defaultFileName;
-        }
-        const safeName = sanitizeFileName(finalFileName);
-        a.download = /\.pdf$/i.test(safeName) ? safeName : safeName + '.pdf';
-
-        document.body.appendChild(a);
-        a.click();
-        
-        setTimeout(() => {
-            try {
-                document.body.removeChild(a);
-                URL.revokeObjectURL(url); 
-            } catch (cleanupError) { console.error("Error during cleanup:", cleanupError); }
-        }, 100);
-        
+        const defaultFileName = `重組後的PDF_${todayText()}.pdf`;
+        const answer = await askText("請確認檔案名稱：", defaultFileName);
+        if (answer === null) return;
+        const safeName = sanitizeFileName(answer.trim() || defaultFileName);
+        downloadBlob(blob, /\.pdf$/i.test(safeName) ? safeName : safeName + '.pdf');
         closePreview();
     }
 
@@ -3873,6 +3981,8 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const { PDFDocument, rgb, PDFName, degrees } = PDFLib;
 
+        // 生成要跑好幾秒，途中使用者仍可移除檔案、復原、排序；用快照才不會拿到別份檔案的頁
+        const { pdfFiles, selectedPages } = makeSnapshot();
         const pageItems = selectedPages.filter(p => p && p.type !== 'divider');
         if (pageItems.length === 0) {
             setProgress('⚠️ 請至少選擇一個頁面', 'error', 3000);
@@ -3899,9 +4009,10 @@ document.addEventListener('DOMContentLoaded', function() {
             const compressConfig = readCompressConfig();
             const addBookmarks = !!(document.getElementById('addBookmarksCheckbox') || {}).checked;
 
-            const today = new Date();
-            const pad2 = (n) => String(n).padStart(2, '0');
-            const dateText = `${today.getFullYear()}-${pad2(today.getMonth() + 1)}-${pad2(today.getDate())}`;
+            const dateText = todayText();
+            const skipped = []; // 無法處理而沒進輸出的頁，結束時一起告知
+            const reportSkipped = () => setProgress(
+                `⚠️ 已生成，但略過了 ${skipped.length} 頁：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? '…' : ''}`, 'error');
 
             // 建立 PDF-Lib 來源文件快取（拆檔與單檔模式共用）
             const pdfLibDocCache = new Map();
@@ -3918,7 +4029,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     try {
                         const bytes = await buildSplitPdf(groups[i].items, {
                             layoutConfig, marksConfig, wmConfig, wmRangeSpec, compressConfig,
-                            splitIndex: i + 1, splitTotal: groups.length, dateText, pdfLibDocCache,
+                            splitIndex: i + 1, splitTotal: groups.length, dateText, pdfLibDocCache, pdfFiles, skipped,
                         });
                         zipped.push({ name: names[i], data: bytes });
                     } catch (splitError) {
@@ -3934,12 +4045,16 @@ document.addEventListener('DOMContentLoaded', function() {
                     const zipName = `重組後的PDF_${dateText}_${zipped.length}檔.zip`;
                     downloadBlob(new Blob([zipBytes], { type: 'application/zip' }), zipName);
                     showNotification(`✅ 已產生 ${zipped.length} 個檔案（ZIP）`, 'success');
-                    setProgress('✅ 拆檔完成！', 'success', 5000);
+                    const failedCount = groups.length - zipped.length;
+                    if (failedCount > 0) setProgress(`⚠️ 有 ${failedCount} 個檔案產生失敗，沒有放進 ZIP`, 'error');
+                    else if (skipped.length > 0) reportSkipped();
+                    else setProgress('✅ 拆檔完成！', 'success', 5000);
                 }
                 return;
             }
 
             let newPdf = await PDFDocument.create();
+            const copiers = new Map();
 
             // --- 合併內容頁 ---
             let contentEntries = []; // 依 selectedPages 順序，只放成功複製的內容頁
@@ -3969,29 +4084,8 @@ document.addEventListener('DOMContentLoaded', function() {
                     continue;
                 }
 
-                if (item.fileIndex === undefined || item.fileIndex === null || !pdfFiles[item.fileIndex] || !pdfFiles[item.fileIndex].file || !item.pageNum) {
-                    console.error("Missing data for page item:", item);
-                    showNotification(`⚠️ 略過 1 頁：來源資料不完整（${item.firstLine || item.pageNum || '未知頁面'}）`, 'error');
-                    continue;
-                }
-
-                const sourceFile = pdfFiles[item.fileIndex];
-
                 try {
-                    const sourcePdf = await loadSourcePdf(item.fileIndex, pdfLibDocCache);
-
-                    if (item.pageNum < 1 || item.pageNum > sourcePdf.getPageCount()) {
-                        console.error(`Invalid page ${item.pageNum} for ${sourceFile.name}`);
-                        showNotification(`⚠️ 略過「${sourceFile.name}」第 ${item.pageNum} 頁：頁碼超出範圍`, 'error');
-                        continue;
-                    }
-
-                    const [copiedPage] = await newPdf.copyPages(sourcePdf, [item.pageNum - 1]);
-                    const existingRotation = copiedPage.getRotation().angle;
-                    const newPage = newPdf.addPage(copiedPage);
-                    const userRotation = item.rotation || 0;
-                    const totalRotation = ((existingRotation + userRotation) % 360 + 360) % 360;
-                    newPage.setRotation(degrees(totalRotation));
+                    const newPage = await copySourcePage(newPdf, item, pdfFiles[item.fileIndex].file, pdfLibDocCache, copiers);
 
                     if (layoutConfig.fit !== 'original') applyCropBox(newPage, item, layoutConfig);
 
@@ -4002,10 +4096,11 @@ document.addEventListener('DOMContentLoaded', function() {
                         scheme: currentScheme,
                     });
                 } catch (loadError) {
-                    console.error(`Error loading/copying page ${item.pageNum} from ${sourceFile.name}:`, loadError);
-                    showNotification(`錯誤：無法處理檔案 "${sourceFile.name}" 第 ${item.pageNum} 頁。`, 'error');
+                    console.error(`處理「${item.fileName}」第 ${item.pageNum} 頁失敗：`, loadError);
+                    skipped.push(`${item.fileName} 第 ${item.pageNum} 頁`);
                 }
             }
+            if (contentEntries.length === 0) throw new Error('沒有任何頁面可以輸出');
 
             reattachPageDests(contentEntries);
 
@@ -4083,6 +4178,8 @@ document.addEventListener('DOMContentLoaded', function() {
                     if (simY < 50) { totalTocPages++; simY = 595 - 90; }
                     simY -= (item.kind === 'divider') ? 35 : TOC_CONFIG.LINE_HEIGHT;
                 }
+                // 騎馬釘要雙面列印：目錄佔奇數頁會讓後面每張紙的正反面錯開，補一頁空白
+                if (impositionConfig.saddle && totalTocPages % 2 !== 0) totalTocPages++;
             }
 
             // --- 分節編號 ---
@@ -4255,6 +4352,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
                     yPosition -= TOC_CONFIG.LINE_HEIGHT;
                 }
+                if (tocPageCount < totalTocPages) { // 騎馬釘補的空白頁
+                    newPdf.insertPage(tocInsertIndex, [842, 595]);
+                    tocPageCount++;
+                }
             }
 
             // --- 頁面標記：頁首／頁尾／頁碼 ---
@@ -4378,7 +4479,8 @@ document.addEventListener('DOMContentLoaded', function() {
             document.getElementById('previewFrame').src = currentPreviewUrl;
             previewModal.showModal();
             
-            setProgress('✅ 預覽生成成功！（' + formatBytes(pdfBytes.length) + '）', 'success', 5000);
+            if (skipped.length > 0) reportSkipped();
+            else setProgress('✅ 預覽生成成功！（' + formatBytes(pdfBytes.length) + '）', 'success', 5000);
             if (compressStats) {
                 showNotification(`🗜️ 已壓縮：合併 ${compressStats.merged} 個重複資源、移除 ${compressStats.removed} 個無用物件、重壓 ${compressStats.images} 張圖片，檔案 ${formatBytes(pdfBytes.length)}`, 'success');
             }

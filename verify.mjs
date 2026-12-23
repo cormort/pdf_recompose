@@ -259,6 +259,13 @@ async function readOutline(targetPage, b64) {
 }
 
 const browser = await chromium.launch();
+// GA 換成空檔：斷網時抓不到會被當成 console error，也避免把測試流量送進正式統計
+const realNewPage = browser.newPage.bind(browser);
+browser.newPage = async (...args) => {
+    const p = await realNewPage(...args);
+    await p.route('https://www.googletagmanager.com/**', r => r.fulfill({ contentType: 'text/javascript', body: '' }));
+    return p;
+};
 const page = await browser.newPage();
 const errors = [];
 page.on('pageerror', e => errors.push('PAGEERROR ' + e.message));
@@ -1764,8 +1771,8 @@ check(numFlat.slice(-4).filter(t => /\b1\b|\b2\b/.test(t)).length === 2,
     '正文的頁碼是 1、2', JSON.stringify(numFlat.slice(-4)));
 check(errors13.length === 0, '分節編號流程沒有 pageerror／console error', errors13.slice(0, 2).join(' | '));
 
-// ── 壓縮檔案大小：同一張大 JPEG 用在 3 頁＋一張 Flate 圖。
-//    逐頁 copyPages 會讓 JPEG 被複製 3 份 → 無損模式要合併回 1 份；標準模式還要把圖縮小重壓。
+// ── 壓縮檔案大小：同一張大 JPEG 用在 3 頁＋一張 Flate 圖，整份檔載入兩次。
+//    同一份來源內不壓縮也只能有 1 份；兩份來源之間的重複由無損模式合併；標準模式還要把圖縮小重壓。
 const pageC = await browser.newPage();
 const errorsC = [];
 pageC.on('pageerror', e => errorsC.push('PAGEERROR ' + e.message));
@@ -1796,7 +1803,7 @@ for (let i = 0; i < 3; i++) {
 }
 const compFixture = join(await mkdtemp(join(tmpdir(), 'pdfrec-')), 'Comp.pdf');
 await writeFile(compFixture, await compDoc.save());
-await pageC.setInputFiles('#fileInput', [compFixture], { timeout: 20000 });
+await pageC.setInputFiles('#fileInput', [compFixture, compFixture], { timeout: 20000 });
 await pageC.waitForFunction(() => /載入完成|累計/.test(document.getElementById('progress').textContent), null, { timeout: 120000 });
 await pageC.evaluate(() => { const cb = document.getElementById('selectAllSource'); cb.checked = true; toggleSelectAllSource(cb); });
 await pageC.click('button:has-text("加入右側")');
@@ -1826,10 +1833,11 @@ const compMediumB64 = await generateWith('medium');
 const [plainSize, losslessSize, mediumSize] = [compPlainB64, compLosslessB64, compMediumB64].map(sizeOf);
 const sizes = `未壓縮 ${plainSize}、無損 ${losslessSize}、標準 ${mediumSize}`;
 console.log(`  （${sizes}）`);
-check(losslessSize < plainSize * 0.5, '無損壓縮把重複 3 份的圖片合併（檔案小於一半）', sizes);
+check(plainSize < sizeOf(imgs.jpg) * 2.7, '同一份來源的 3 頁共用一張圖，不壓縮也只輸出一份', `圖 ${sizeOf(imgs.jpg)}、${sizes}`);
+check(losslessSize < plainSize * 0.6, '無損壓縮把兩份來源之間重複的圖片合併', sizes);
 check(mediumSize < losslessSize * 0.7, '標準壓縮再把大圖縮小重壓', sizes);
 const compMediumDoc = await PDFDocument.load(Buffer.from(compMediumB64, 'base64'));
-check(compMediumDoc.getPageCount() === 3, '壓縮後頁數不變', `${compMediumDoc.getPageCount()}`);
+check(compMediumDoc.getPageCount() === 6, '壓縮後頁數不變', `${compMediumDoc.getPageCount()}`);
 const compImgSizes = [];
 for (const [, obj] of compMediumDoc.context.enumerateIndirectObjects()) {
     const d = obj.dict;
@@ -2326,6 +2334,230 @@ const impLeaves = (await countPageObjects(await genPreviewR())).leaves;
 check(impLeaves === 3, '2-up 拼版輸出只剩 3 張紙的頁面物件（原頁面已清掉）', `pageObjects=${impLeaves}`);
 
 check(errorsR.length === 0, '修正回歸測試全程無 pageerror／console error', errorsR.slice(0, 3).join(' | '));
+
+// ── 26. 第三輪 review 修正的回歸守門 ──
+// 前面的測試檔都由 pdf-lib 產生（Contents 一律是陣列、原點一律 (0,0)），抓不到一般 PDF 的問題，
+// 這裡改用手寫的 PDF。objs[i] 是物件 i+1：字串，或 { stream, dict }。
+async function writeRawPdf(name, objs) {
+    const parts = [Buffer.from('%PDF-1.4\n')];
+    const offsets = [];
+    let pos = parts[0].length;
+    const push = (text) => { const b = Buffer.from(text, 'latin1'); parts.push(b); pos += b.length; };
+    objs.forEach((o, i) => {
+        offsets.push(pos);
+        push(`${i + 1} 0 obj\n${typeof o === 'string' ? o : `<<${o.dict || ''}/Length ${o.stream.length}>>\nstream\n${o.stream}\nendstream`}\nendobj\n`);
+    });
+    const xref = pos;
+    push(`xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`);
+    push(`trailer\n<</Size ${objs.length + 1}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF`);
+    const file = join(await mkdtemp(join(tmpdir(), 'pdfrec-raw-')), `${name}.pdf`);
+    await writeFile(file, Buffer.concat(parts));
+    return file;
+}
+// 3 頁，每頁 40pt 的 RAW1..3 在 (200,400)，Contents 是單一 stream（多數真實 PDF 的樣子）
+const rawObjs = ({ box = '/MediaBox[0 0 595 842]', catalog = '', firstPage = '', font = '<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>', text = n => `(RAW${n})` } = {}) => [
+    `<</Type/Catalog/Pages 2 0 R${catalog}>>`, '<</Type/Pages/Count 3/Kids[3 0 R 4 0 R 5 0 R]>>',
+    ...[6, 7, 8].map((c, i) => `<</Type/Page/Parent 2 0 R${box}/Resources<</Font<</F1 9 0 R>>>>/Contents ${c} 0 R${i === 0 ? firstPage : ''}>>`),
+    ...[1, 2, 3].map(n => ({ stream: `BT /F1 40 Tf 200 400 Td ${text(n)} Tj ET` })), font,
+];
+const setR = (values) => pageR.evaluate((v) => {
+    for (const [id, value] of Object.entries(v)) {
+        const el = document.getElementById(id);
+        if (typeof value === 'boolean') el.checked = value; else el.value = value;
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+}, values);
+const textItemsR = (b64) => pageR.evaluate(async (data64) => {
+    const doc = await pdfjsLib.getDocument({ data: Uint8Array.from(atob(data64), c => c.charCodeAt(0)) }).promise;
+    const out = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+        const items = (await (await doc.getPage(i)).getTextContent()).items.filter(t => t.str.trim());
+        out.push(items.map(t => ({ s: t.str, x: t.transform[4], y: t.transform[5], size: Math.hypot(t.transform[0], t.transform[1]) })));
+    }
+    return out;
+}, b64);
+const cellsOf = (pages) => JSON.stringify(pages.map(p => p.cells.map(c => c.join('')).join('|')));
+
+// 26.1 單一 stream 的 Contents 也要跟著縮放（原本只改了頁面框，內容留在原大小被切掉）
+const rawFile = await writeRawPdf('raw', rawObjs());
+await loadAndAddR(rawFile);
+await setR({ enableLayoutCheckbox: true, layoutFitSelect: 'original', uniformSizeSelect: 'a5' });
+const rawA5 = await textItemsR(await genPreviewR());
+check(rawA5.every(p => p.length === 1 && Math.abs(p[0].size - 28.2) < 0.2 && Math.abs(p[0].x - 141) < 1.5),
+    '統一尺寸：Contents 為單一 stream 的 PDF 也會縮放內容', JSON.stringify(rawA5[0]));
+
+// 26.2 裁白邊＋拼版：裁過的頁原點不在 (0,0)，內容要落在格子裡（原本整張空白）
+await setR({ layoutFitSelect: 'content', uniformSizeSelect: 'original', enableImpositionCheckbox: true, impositionNUpSelect: '2', impositionSaddleCheckbox: false, impositionSheetSizeSelect: 'original' });
+const cropUp = cellsOf(await readCellsByGrid(pageR, await genPreviewR(), 2, 1));
+check(cropUp === JSON.stringify(['RAW1|RAW2', 'RAW3|']), '裁白邊後再拼版，內容仍在正確的格子裡', cropUp);
+
+// 26.3 拼版以看得到的範圍（CropBox）為準
+await loadAndAddR(await writeRawPdf('cropbox', rawObjs({ box: '/MediaBox[0 0 595 842]/CropBox[150 350 450 500]' })));
+await setR({ enableImpositionCheckbox: true, impositionNUpSelect: '2' });
+const boxUp = await readCellsByGrid(pageR, await genPreviewR(), 2, 1);
+check(JSON.stringify(boxUp[0].size) === '[300,150]' && cellsOf(boxUp) === JSON.stringify(['RAW1|RAW2', 'RAW3|']),
+    '拼版使用來源頁的 CropBox，不會露出被裁掉的範圍', JSON.stringify(boxUp));
+
+// 26.4 騎馬釘＋目錄：目錄補成偶數頁，每張紙的正反面才不會錯開
+await loadAndAddR(fixtureMark4);
+await setR({ enableImpositionCheckbox: true, impositionSaddleCheckbox: true, addTocCheckbox: true });
+const saddleToc = await readCellsByGrid(pageR, await genPreviewR(), 2, 1);
+check(saddleToc.length === 4 && cellsOf(saddleToc.slice(1)) === JSON.stringify(['|', 'P4|P1', 'P2|P3']),
+    '騎馬釘搭配目錄時，目錄補成偶數頁', cellsOf(saddleToc));
+await setR({ impositionSaddleCheckbox: false });
+
+// 26.5 具名目的地的連結（LaTeX 等工具的預設）要指到輸出中的頁；同一頁選兩次時連結範圍只能縮放一次
+await loadAndAddR(await writeRawPdf('named', rawObjs({
+    catalog: '/Names<</Dests<</Kids[<</Names[(ch3)[5 0 R/Fit]]>>]>>>>/Dests<</old2<</D[4 0 R/Fit]>>>>',
+    firstPage: '/Annots[<</Type/Annot/Subtype/Link/Rect[200 400 300 440]/A<</S/GoTo/D(ch3)>>>><</Type/Annot/Subtype/Link/Rect[200 300 300 340]/Dest/old2>>]',
+})));
+await pageR.evaluate(() => { clearAllSourceChecks(); toggleSourceCheck(0, 0, {}); batchAddToTarget(); });
+await setR({ enableLayoutCheckbox: true, layoutFitSelect: 'original', uniformSizeSelect: 'a5' });
+const namedDoc = await PDFDocument.load(Buffer.from(await genPreviewR(), 'base64'));
+const namedPages = namedDoc.getPages();
+const namedLinks = [0, 3].map(i => namedPages[i].node.Annots().asArray().map((_, k) => {
+    const annot = namedPages[i].node.Annots().lookup(k);
+    const action = annot.lookup(PDFName.of('A'));
+    const dest = action ? action.lookup(PDFName.of('D')) : annot.lookup(PDFName.of('Dest'));
+    return [namedPages.findIndex(p => dest.get && p.ref === dest.get(0)), Math.round(annot.lookup(PDFName.of('Rect')).lookup(0).asNumber())];
+}));
+check(JSON.stringify(namedLinks) === JSON.stringify([[[2, 141], [1, 141]], [[2, 141], [1, 141]]]),
+    '具名目的地的連結指到正確頁，重複選的頁連結範圍也正確', JSON.stringify(namedLinks));
+
+// 26.6 沒有內嵌字型的中文 PDF 要讀得到字，不能被當成空白頁
+await loadAndAddR(await writeRawPdf('cns', rawObjs({
+    text: () => '<9810 7B97 66F8>',
+    font: '<</Type/Font/Subtype/Type0/BaseFont/MingLiU/Encoding/UniCNS-UCS2-H/DescendantFonts[<</Type/Font/Subtype/CIDFontType2/BaseFont/MingLiU/CIDSystemInfo<</Registry(Adobe)/Ordering(CNS1)/Supplement 0>>/DW 1000/FontDescriptor<</Type/FontDescriptor/FontName/MingLiU/Flags 4/FontBBox[0 -200 1000 900]/ItalicAngle 0/Ascent 800/Descent -200/CapHeight 700/StemV 80>>>>]>>',
+})));
+const cns = await pageR.evaluate(() => ({ title: getTocSnapshot()[0].title, blank: getContentBoxes()[0].filter(b => b === null).length }));
+check(cns.title === '預算書' && cns.blank === 0, '沒有內嵌字型的中文 PDF 讀得到字、不會被當成空白頁', JSON.stringify(cns));
+
+// 26.6b 縮圖改用不等動畫幀的 print 模式後，沒設列印旗標的註解仍要看得到（否則裁白邊會把它切掉）
+await loadAndAddR(await writeRawPdf('noprint', [
+    '<</Type/Catalog/Pages 2 0 R>>', '<</Type/Pages/Count 1/Kids[3 0 R]>>',
+    '<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Annots[4 0 R]>>',
+    '<</Type/Annot/Subtype/Stamp/F 0/Rect[100 100 200 200]/AP<</N 5 0 R>>>>',
+    { dict: '/Type/XObject/Subtype/Form/BBox[0 0 100 100]', stream: '0 0 100 100 re f' },
+]));
+const stampBox = await pageR.evaluate(() => getContentBoxes()[0][0]);
+check(stampBox && Math.abs(stampBox.left - 100) <= 2 && Math.abs(stampBox.top - 200) <= 2, '不可列印的註解仍算在頁面內容裡', JSON.stringify(stampBox));
+
+// 26.7 加密檔（只有擁有者密碼，閱讀器打得開）在載入時就擋下；原本會輸出一片空白卻顯示成功
+const encFile = join(await mkdtemp(join(tmpdir(), 'pdfrec-enc-')), 'enc.pdf');
+await writeFile(encFile, Buffer.from('JVBERi0xLjQKMSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFI+PgplbmRvYmoKMiAwIG9iago8PC9UeXBlL1BhZ2VzL0NvdW50IDEvS2lkc1szIDAgUl0+PgplbmRvYmoKMyAwIG9iago8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL01lZGlhQm94WzAgMCAyMDAgMjAwXT4+CmVuZG9iago0IDAgb2JqCjw8L0ZpbHRlci9TdGFuZGFyZC9WIDEvUiAyL088YzkyNDIyNjg3ZmFjZWU2ODZlMzczZjEwYjVjN2QwNDczODA1MzE1MmY3ZTJlZTMwZTExYzY5ZWM0NDI1NzZhYj4vVTwxM2YzNjMzZjNjOGZlNDE4Njk2NDhjZmE1NTUyY2U2N2Q1MmE3ODZjMmNhNzM3ZjhmOWMwZTQ5NjQwM2NkNGFlPi9QIC00Pj4KZW5kb2JqCnhyZWYKMCA1CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAwOSAwMDAwMCBuIAowMDAwMDAwMDU0IDAwMDAwIG4gCjAwMDAwMDAxMDUgMDAwMDAgbiAKMDAwMDAwMDE3MCAwMDAwMCBuIAp0cmFpbGVyCjw8L1NpemUgNSAvUm9vdCAxIDAgUiAvRW5jcnlwdCA0IDAgUi9JRFs8MzAzMTMyMzMzNDM1MzYzNzM4Mzk2MTYyNjM2NDY1NjY+PDMwMzEzMjMzMzQzNTM2MzczODM5NjE2MjYzNjQ2NTY2Pl0+PgpzdGFydHhyZWYKMzU1CiUlRU9G', 'base64'));
+await resetPageR();
+const errorsBeforeEnc = errorsR.length;
+await pageR.setInputFiles('#fileInput', [encFile]);
+await pageR.waitForFunction(() => /載入完成|累計|載入失敗/.test(document.getElementById('progress').textContent), null, { timeout: 30000 });
+const encNote = await pageR.textContent('#notification');
+check(/enc\.pdf（.*加密/.test(encNote) && await pageR.evaluate(() => document.querySelectorAll('#fileList li').length) === 0,
+    '加密的 PDF 在載入時就擋下並說明原因', encNote);
+errorsR.splice(errorsBeforeEnc); // 載入失敗會照例寫 console.error，這裡是預期的
+
+// 26.8 生成途中移除檔案，輸出仍是按下生成當時的內容（原本 C 的頁會被換成 B 的頁）
+await resetPageR();
+await pageR.setInputFiles('#fileInput', [rawFile, fixtureMark4, fixtureA]);
+await pageR.waitForFunction(() => /載入完成|累計/.test(document.getElementById('progress').textContent) && document.querySelectorAll('#fileList li').length === 3, null, { timeout: 60000 });
+await pageR.evaluate(() => {
+    for (const f of [1, 2]) for (const i of [0, 1]) toggleSourceCheck(f, i, {});
+    batchAddToTarget();
+    const load = PDFLib.PDFDocument.load;
+    PDFLib.PDFDocument.load = (...args) => { PDFLib.PDFDocument.load = load; removeFile(0); return load.apply(PDFLib.PDFDocument, args); };
+});
+const midEdit = (await textItemsR(await genPreviewR())).map(p => p[0].s);
+check(JSON.stringify(midEdit) === JSON.stringify(['P1', 'P2', 'Chapter 1 Title', 'Chapter 2 Title']),
+    '生成途中移除來源檔案不會輸出錯的頁', JSON.stringify(midEdit));
+
+// 26.9 有頁面處理失敗時要說出來，不能顯示成功
+await loadAndAddR(rawFile);
+const errorsBeforeSkip = errorsR.length;
+await pageR.evaluate(() => {
+    const make = PDFLib.PDFObjectCopier.for;
+    let n = 0;
+    PDFLib.PDFObjectCopier.for = (...args) => {
+        const copier = make(...args), copy = copier.copy;
+        copier.copy = (node) => { if (node instanceof PDFLib.PDFPageLeaf && ++n === 2) { PDFLib.PDFObjectCopier.for = make; throw new Error('測試用的壞頁'); } return copy(node); };
+        return copier;
+    };
+    document.getElementById('previewModal').close();
+    document.getElementById('generateBtn').click();
+});
+await pageR.waitForFunction(() => /已生成，但略過|預覽生成成功|生成失敗/.test(document.getElementById('progress').textContent), null, { timeout: 30000 });
+const skipNote = (await pageR.textContent('#progress')).trim();
+const skipTexts = (await textItemsR(await readPreviewB64(pageR))).map(p => p[0].s);
+check(/略過了 1 頁：raw\.pdf 第 2 頁/.test(skipNote) && JSON.stringify(skipTexts) === JSON.stringify(['RAW1', 'RAW3']),
+    '有頁面無法處理時會列出是哪一頁，其餘頁面照常輸出', `${skipNote} ${JSON.stringify(skipTexts)}`);
+errorsR.splice(errorsBeforeSkip);
+
+// 26.10 帶 EXIF 方向的 JPEG 重壓後不能被轉向（左紅右藍要維持左紅右藍）
+const exifJpg = Buffer.from(await pageR.evaluate(async () => {
+    const c = document.createElement('canvas'); c.width = 3000; c.height = 1000;
+    const g = c.getContext('2d');
+    g.fillStyle = 'red'; g.fillRect(0, 0, 1500, 1000);
+    g.fillStyle = 'blue'; g.fillRect(1500, 0, 1500, 1000);
+    for (let i = 0; i < 20000; i++) { g.fillStyle = `rgba(0,0,0,${Math.random() * 0.15})`; g.fillRect(Math.random() * 3000, Math.random() * 1000, 9, 9); }
+    const bytes = new Uint8Array(await (await new Promise(r => c.toBlob(r, 'image/jpeg', 0.98))).arrayBuffer());
+    let s = ''; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return btoa(s);
+}), 'base64');
+const exifApp1 = Buffer.from('ffe100224578696600004d4d002a00000008000101120003000000010006000000000000', 'hex'); // Orientation = 6
+const exifDoc = await PDFDocument.create();
+exifDoc.addPage([600, 200]).drawImage(await exifDoc.embedJpg(Buffer.concat([exifJpg.subarray(0, 2), exifApp1, exifJpg.subarray(2)])), { x: 0, y: 0, width: 600, height: 200 });
+const exifFile = join(await mkdtemp(join(tmpdir(), 'pdfrec-exif-')), 'exif.pdf');
+await writeFile(exifFile, await exifDoc.save());
+await loadAndAddR(exifFile);
+await setR({ enableCompressCheckbox: true, compressLevelSelect: 'medium' });
+const exifPx = await pageR.evaluate(async (data64) => {
+    const doc = await pdfjsLib.getDocument({ data: Uint8Array.from(atob(data64), c => c.charCodeAt(0)) }).promise;
+    const pg = await doc.getPage(1), viewport = pg.getViewport({ scale: 1 });
+    const c = document.createElement('canvas'); c.width = 600; c.height = 200;
+    await pg.render({ canvasContext: c.getContext('2d'), viewport }).promise;
+    return [100, 500].map(x => { const [r, , b] = c.getContext('2d').getImageData(x, 100, 1, 1).data; return r > b ? '紅' : '藍'; }).join('');
+}, await genPreviewR());
+const exifRecompressed = /重壓 1 張/.test(await pageR.textContent('#notification'));
+check(exifRecompressed && exifPx === '紅藍', '帶 EXIF 方向的 JPEG 重壓後方向不變', `重壓=${exifRecompressed} ${exifPx}`);
+
+// 26.11 拆檔檔名：標題裡的 $& 與 {total} 要原樣保留
+await loadAndAddR(rawFile);
+await pageR.evaluate(() => { addSectionDivider(); });
+await pageR.waitForSelector('#askDialog[open]');
+await pageR.fill('#askDialogInput', 'US$$5 $& {total}');
+await pageR.click('#askDialogOk');
+await pageR.evaluate(() => moveLastItemTo(0));
+await setR({ enableSplitCheckbox: true, splitNameFormat: '{n}_{title}' });
+await pageR.click('#generateBtn');
+await pageR.waitForFunction(() => /拆檔完成|拆檔失敗/.test(document.getElementById('progress').textContent), null, { timeout: 30000 });
+const dollarZip = Buffer.from(await pageR.evaluate(() => getLastExportZip()), 'base64');
+const dollarName = dollarZip.subarray(30, 30 + dollarZip.readUInt16LE(26)).toString();
+check(dollarName === '01_US$$5 $& {total}.pdf', '拆檔檔名保留標題裡的特殊符號', dollarName);
+await setR({ enableSplitCheckbox: false, splitNameFormat: '{title}' });
+
+// 26.12 檔案都移除後，工作階段（含檔案內容）要一起從磁碟清掉
+await loadAndAddR(rawFile);
+const sessionFilesR = () => pageR.evaluate(() => new Promise((resolve) => {
+    const r = indexedDB.open('pdf-recompose', 1);
+    r.onsuccess = () => { const g = r.result.transaction('session').objectStore('session').get('current'); g.onsuccess = () => { r.result.close(); resolve(g.result ? g.result.files.length : 0); }; };
+}));
+await pageR.evaluate(() => flushSessionSave());
+const savedBefore = await sessionFilesR();
+await resetPageR();
+await pageR.evaluate(() => flushSessionSave());
+const savedAfter = await sessionFilesR();
+check(savedBefore === 1 && savedAfter === 0, '移除所有檔案後，工作階段不會留在 IndexedDB', `${savedBefore} → ${savedAfter}`);
+
+// 26.13 樣式：右側旋轉鈕要看得見（原本白字配淺灰底）、縮圖模式的頁碼要在卡片裡
+await loadAndAddR(rawFile);
+const styleR = await pageR.evaluate(() => {
+    setViewMode('grid');
+    const btn = getComputedStyle(document.querySelector('#targetPanel .btn-rotate-left'));
+    const card = document.querySelector('.page-item');
+    const out = { color: btn.color, bg: btn.backgroundColor, overflow: card.querySelector('.page-number').getBoundingClientRect().bottom - card.getBoundingClientRect().bottom };
+    setViewMode('list');
+    return out;
+});
+check(styleR.color !== 'rgb(255, 255, 255)' && styleR.overflow <= 0, '右側旋轉鈕看得見、縮圖頁碼不超出卡片', JSON.stringify(styleR));
+
+check(errorsR.length === 0, '第三輪回歸測試全程無 pageerror／console error', errorsR.slice(0, 3).join(' | '));
 
 await browser.close();
 server.close();

@@ -291,8 +291,6 @@ body {
 .btn-danger:hover { background: var(--danger-600); }
 
 /* 工具列小按鈕 = HeroUI flat/solid size-sm */
-.batch-btn-row .btn-batch,
-.batch-btn-row .btn-panel-action,
 .btn-batch,
 .btn-panel-action {
     display: inline-flex;
@@ -776,7 +774,7 @@ button.toc-reset-btn.toc-preset-btn { margin: 0; height: 28px; padding: 0 8px; f
 .page-thumb {
     overflow: hidden; display: flex;
     justify-content: center; align-items: center;
-    height: 100%; width: 100%;
+    width: 100%;
 }
 
 .file-list-item span {
