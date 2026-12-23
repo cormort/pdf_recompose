@@ -53,6 +53,8 @@ document.addEventListener('DOMContentLoaded', function() {
     // 中文字型快取（按需載入、子集化嵌入）
     let cachedCjkFontBytes = null;
     let warnedCjkUnavailable = false;
+    let cjkCodePoints = null;             // 內建字型有的字（Set），載入字型後才有值
+    const missingGlyphs = new Set();      // 這次生成中印成方框的字，結束時提示
     // File 位元組快取（避免每次防抖存檔重複讀取同一份檔）
     const fileBytesCache = new WeakMap();
     // askDialog 序列化佇列，避免並發呼叫卡死或蓋掉彼此的回呼
@@ -3961,12 +3963,25 @@ document.addEventListener('DOMContentLoaded', function() {
     // 混合字型繪製：ASCII 用 Helvetica（抽取正確），CJK 用思源黑體。
     // 原因：pdf-lib + fontkit 對 CJK 字型的 ASCII 子集化會產生錯誤 glyph 對映
     // （渲染正常，但搜尋/複製會得到亂碼），拆開用標準字型則完全正常。
+    // 內建字型沒有的符號：有相近的就換，純裝飾的（表情符號、Office 的私用區項目符號）略過；
+    // 文字、標點、貨幣、數學符號會影響意思，保留方框並在生成後提示
+    const GLYPH_SUBSTITUTES = {
+        '☑': '✓', '✔': '✓', '✅': '✓', '☐': '□', '⬜': '□',
+        '☒': '×', '✗': '×', '✘': '×', '✖': '×', '❌': '×',
+        '►': '▶', '➜': '→', '➔': '→', '➡': '→', '⭐': '★',
+    };
+
     function splitMixedRuns(text) {
         const runs = [];
         let cur = null;
         for (let ch of text) {
             // 控制字元（貼上的 Tab、壞 PDF 抽出的 \u0001…）Helvetica 編不了，會讓整份生成失敗
             if (ch < ' ' || ch === '\x7F') ch = ' ';
+            if (ch > '\x7F' && cjkCodePoints && !cjkCodePoints.has(ch.codePointAt(0))) {
+                if (GLYPH_SUBSTITUTES[ch]) ch = GLYPH_SUBSTITUTES[ch];
+                else if (/\s/.test(ch)) ch = ' ';
+                else if (!/[\p{L}\p{N}\p{P}\p{Sm}\p{Sc}]/u.test(ch)) continue;
+            }
             const isAscii = ch.codePointAt(0) <= 0x7F;
             if (!cur || cur.ascii !== isAscii) {
                 cur = { ascii: isAscii, s: ch };
@@ -4022,6 +4037,9 @@ document.addEventListener('DOMContentLoaded', function() {
         let drawnWidth = 0;
         for (const run of runs) {
             const font = run.ascii ? asciiFont : cjkFont;
+            if (!run.ascii && cjkCodePoints) {
+                for (const ch of run.s) if (!cjkCodePoints.has(ch.codePointAt(0))) missingGlyphs.add(ch);
+            }
             page.drawText(run.s, { x: cx, y: cy, size: size, font: font, color: color, ...extra });
             const w = font.widthOfTextAtSize(run.s, size);
             cx += w * cos;
@@ -4155,6 +4173,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const fontBytes = await loadCjkFontBytes();
             doc.registerFontkit(fontkit);
             const customFont = await doc.embedFont(fontBytes, { subset: true });
+            cjkCodePoints = cjkCodePoints || new Set(customFont.getCharacterSet());
             return { customFont, asciiFont, cjkFont: customFont, cjkFontAvailable: true };
         } catch (fontError) {
             console.error('中文字型載入失敗:', fontError);
@@ -4186,6 +4205,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         isGenerating = true;
         warnedCjkUnavailable = false;
+        missingGlyphs.clear();
         const generateBtn = document.getElementById('generateBtn');
         if (generateBtn) generateBtn.disabled = true;
 
@@ -4206,8 +4226,10 @@ document.addEventListener('DOMContentLoaded', function() {
 
             const dateText = todayText();
             const skipped = []; // 無法處理而沒進輸出的頁，結束時一起告知
-            const reportSkipped = () => setProgress(
-                `⚠️ 已生成，但略過了 ${skipped.length} 頁：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? '…' : ''}`, 'error');
+            const reportSkipped = () => setProgress('⚠️ 已生成，但' + [
+                skipped.length > 0 && `略過了 ${skipped.length} 頁：${skipped.slice(0, 5).join('、')}${skipped.length > 5 ? '…' : ''}`,
+                missingGlyphs.size > 0 && `內建字型沒有這些字，會印成方框：${[...missingGlyphs].slice(0, 10).join('、')}${missingGlyphs.size > 10 ? '…' : ''}`,
+            ].filter(Boolean).join('；'), 'error');
 
             // 建立 PDF-Lib 來源文件快取（拆檔與單檔模式共用）
             const pdfLibDocCache = new Map();
@@ -4242,7 +4264,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     showNotification(`✅ 已產生 ${zipped.length} 個檔案（ZIP）`, 'success');
                     const failedCount = groups.length - zipped.length;
                     if (failedCount > 0) setProgress(`⚠️ 有 ${failedCount} 個檔案產生失敗，沒有放進 ZIP`, 'error');
-                    else if (skipped.length > 0) reportSkipped();
+                    else if (skipped.length > 0 || missingGlyphs.size > 0) reportSkipped();
                     else setProgress('✅ 拆檔完成！', 'success', 5000);
                 }
                 return;
@@ -4674,7 +4696,7 @@ document.addEventListener('DOMContentLoaded', function() {
             document.getElementById('previewFrame').src = currentPreviewUrl;
             previewModal.showModal();
             
-            if (skipped.length > 0) reportSkipped();
+            if (skipped.length > 0 || missingGlyphs.size > 0) reportSkipped();
             else setProgress('✅ 預覽生成成功！（' + formatBytes(pdfBytes.length) + '）', 'success', 5000);
             if (compressStats) {
                 showNotification(`🗜️ 已壓縮：合併 ${compressStats.merged} 個重複資源、移除 ${compressStats.removed} 個無用物件、重壓 ${compressStats.images} 張圖片，檔案 ${formatBytes(pdfBytes.length)}`, 'success');

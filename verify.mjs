@@ -2642,6 +2642,40 @@ const missingGlyphs = await pageR.evaluate(async (d) => {
 }, await genPreviewR());
 check(missingGlyphs.total >= 19 && missingGlyphs.missing === '', '目錄的每個中文字都有畫出來', JSON.stringify(missingGlyphs));
 
+// 26.16 內建字型沒有的符號：有相近的替換、純裝飾的略過，都不能印成方框；罕用字不能悄悄消失，要提示
+const genWithTitleR = async (title) => {
+    await loadAndAddR(rawFile);
+    await setR({ addTocCheckbox: true, addWatermarkCheckbox: true, watermarkText: '✅內部📌講義' });
+    await pageR.evaluate(async (t) => {
+        const pending = addSectionDivider();
+        await new Promise(r => setTimeout(r, 0));
+        document.getElementById('askDialogInput').value = t;
+        document.getElementById('askDialogOk').click();
+        await pending;
+        moveLastItemTo(0);
+        document.getElementById('progress').textContent = '';
+        generatePDF();
+    }, title);
+    await pageR.waitForFunction(() => /已生成，但|預覽生成成功|生成失敗/.test(document.getElementById('progress').textContent), null, { timeout: 60000 });
+    const note = await pageR.textContent('#progress');
+    // 不用 textItemsR：它會濾掉只有空白的文字段，這裡要驗空白有保留
+    const pages = await pageR.evaluate(async () => {
+        const doc = await pdfjsLib.getDocument({ data: await (await fetch(document.getElementById('previewFrame').src)).arrayBuffer() }).promise;
+        const out = [];
+        for (let i = 1; i <= doc.numPages; i++) out.push((await (await doc.getPage(i)).getTextContent()).items.map(t => t.str).join(''));
+        previewModal.close();
+        return out;
+    });
+    return { note, pages };
+};
+const symbols = await genWithTitleR('審核☑一✔二☐三☒四►五➜六💡七\uF0B7八\u2009A九');
+check(symbols.pages[0].includes('審核✓一✓二□三×四▶五→六七八 A九') && symbols.pages[1].includes('✓內部講義') && /預覽生成成功/.test(symbols.note),
+    '字型沒有的符號會替換或略過，不印成方框', JSON.stringify(symbols));
+const rareChar = await genWithTitleR('𠮷野家💡採購');
+check(/已生成，但內建字型沒有這些字.*𠮷/.test(rareChar.note) && !rareChar.note.includes('💡') && rareChar.pages[0].includes('野家採購'),
+    '字型沒有的罕用字會提示，不會悄悄消失', JSON.stringify(rareChar));
+await setR({ addWatermarkCheckbox: false });
+
 check(errorsR.length === 0, '第三輪回歸測試全程無 pageerror／console error', errorsR.slice(0, 3).join(' | '));
 
 await browser.close();
