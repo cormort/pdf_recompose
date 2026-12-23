@@ -738,20 +738,27 @@ document.addEventListener('DOMContentLoaded', function() {
         let loadedCount = 0;
         const loadedFiles = [];
         const failedFiles = [];
+        const unlockedFiles = [];
         for (const [fileIdx, file] of files.entries()) {
             const fileData = { name: file.name, file: file, pages: [] };
             try {
                 setProgress(`⏳ 正在載入檔案 ${fileIdx + 1}/${files.length}...`);
-                const arrayBuffer = await file.arrayBuffer();
                 // cMapUrl：沒有內嵌字型的中文 PDF（常見於公文）要靠 CMap 才讀得到字，否則整頁會被當成空白
-                const pdf = await pdfjsLib.getDocument({
-                    data: arrayBuffer, isEvalSupported: false, cMapUrl: './cmaps/', cMapPacked: true,
+                const openPdf = async () => pdfjsLib.getDocument({
+                    data: await fileData.file.arrayBuffer(), isEvalSupported: false, cMapUrl: './cmaps/', cMapPacked: true,
                 }).promise;
-                // pdf.js 看得到加密檔的內容，但 pdf-lib 不會解密，產出會是一片空白，所以在載入時就擋下
+                let pdf = await openPdf();
+                // pdf-lib 不會解密（產出會是一片空白），所以換成解開的副本；重新開啟是為了讓縮圖反映實際會輸出的內容
                 const meta = await pdf.getMetadata().catch(() => null);
                 if (meta && meta.info && meta.info.EncryptFilterName) {
                     await pdf.destroy();
-                    throw new Error('檔案有加密保護，請改用未加密的版本');
+                    const bytes = await decryptPdf(new Uint8Array(await file.arrayBuffer())).catch(error => {
+                        console.error(error);
+                        throw new Error('不支援這種加密方式，請改用未加密的版本');
+                    });
+                    fileData.file = new File([bytes], file.name, { type: 'application/pdf' });
+                    pdf = await openPdf();
+                    unlockedFiles.push(file.name);
                 }
                 setProgress(`⏳ 正在載入「${file.name}」(${pdf.numPages} 頁)...`);
                 
@@ -871,6 +878,8 @@ document.addEventListener('DOMContentLoaded', function() {
         if (generateBtn && !isGenerating) generateBtn.disabled = false;
         if (failedFiles.length > 0) {
             showNotification(`⚠️ ${failedFiles.length} 個檔案載入失敗：${failedFiles.join('、')}`, 'error');
+        } else if (unlockedFiles.length > 0) {
+            showNotification(`🔓 ${unlockedFiles.length} 個檔案原本有加密或編輯限制，輸出的 PDF 不會保留這些限制`, 'info');
         }
 
         // 載入期間排隊的檔案接續處理
@@ -1384,11 +1393,196 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
+    // ── 解開「不用密碼就能開啟」的加密 PDF（ISO 32000-2 §7.6，使用者密碼為空）──
+    // AES、SHA 用瀏覽器內建的 crypto.subtle；MD5、RC4 沒有內建，只好自己寫。
+    const concatBytes = (...parts) => {
+        const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+        let at = 0;
+        for (const part of parts) { out.set(part, at); at += part.length; }
+        return out;
+    };
+
+    function md5(bytes) {
+        const shifts = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
+        const msg = new Uint8Array((((bytes.length + 8) >> 6) + 1) * 64);
+        msg.set(bytes);
+        msg[bytes.length] = 0x80;
+        const view = new DataView(msg.buffer);
+        view.setUint32(msg.length - 8, bytes.length * 8, true);
+        const h = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+        for (let at = 0; at < msg.length; at += 64) {
+            let [a, b, c, d] = h;
+            for (let i = 0; i < 64; i++) {
+                let f, g;
+                if (i < 16) { f = (b & c) | (~b & d); g = i; }
+                else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+                else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+                else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+                const sum = (a + f + Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32) + view.getUint32(at + g * 4, true)) | 0;
+                const s = shifts[i >> 4][i % 4];
+                a = d; d = c; c = b;
+                b = (b + ((sum << s) | (sum >>> (32 - s)))) | 0;
+            }
+            h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        }
+        return new Uint8Array(Int32Array.from(h, v => v | 0).buffer);
+    }
+
+    function rc4(key, data) {
+        const s = Uint8Array.from({ length: 256 }, (_, i) => i);
+        const swap = (i, j) => { const t = s[i]; s[i] = s[j]; s[j] = t; };
+        for (let i = 0, j = 0; i < 256; i++) { j = (j + s[i] + key[i % key.length]) & 255; swap(i, j); }
+        const out = new Uint8Array(data.length);
+        for (let n = 0, i = 0, j = 0; n < data.length; n++) {
+            i = (i + 1) & 255;
+            j = (j + s[i]) & 255;
+            swap(i, j);
+            out[n] = data[n] ^ s[(s[i] + s[j]) & 255];
+        }
+        return out;
+    }
+
+    const aesCbc = async (mode, key, iv, data) => new Uint8Array(await crypto.subtle[mode]({ name: 'AES-CBC', iv },
+        await crypto.subtle.importKey('raw', key, 'AES-CBC', false, [mode]), data));
+    // crypto.subtle 只收 padding 正確的資料；在後面補一個「解開剛好是 padding」的區塊，就能原樣解出任何內容
+    async function aesDecryptRaw(key, iv, data) {
+        const tail = await aesCbc('encrypt', key, data.slice(-16), new Uint8Array(0));
+        return aesCbc('decrypt', key, iv, concatBytes(data, tail));
+    }
+
+    // 空密碼對應的檔案金鑰；驗證不過就丟錯，避免用錯的金鑰解出亂碼
+    async function pdfFileKey(encrypt, id) {
+        const { PDFName, PDFNumber, PDFBool } = PDFLib;
+        const get = key => encrypt.lookup(PDFName.of(key));
+        const num = (key, fallback) => get(key) instanceof PDFNumber ? get(key).asNumber() : fallback;
+        const revision = num('R');
+        const U = get('U').asBytes();
+        const verify = (expected) => {
+            if (!expected.every((byte, i) => byte === U[i])) throw new Error('加密金鑰驗證失敗');
+        };
+
+        if (revision >= 5) { // AES-256
+            const sha = async (bits, data) => new Uint8Array(await crypto.subtle.digest(`SHA-${bits}`, data));
+            const hash = async (salt) => {
+                let k = await sha(256, salt);
+                if (revision === 5) return k;
+                for (let i = 0, last = 0; i < 64 || last > i - 32; i++) {
+                    const block = concatBytes(...Array(64).fill(k));
+                    const e = (await aesCbc('encrypt', k.slice(0, 16), k.slice(16, 32), block)).slice(0, block.length);
+                    k = await sha([256, 384, 512][e.slice(0, 16).reduce((sum, byte) => sum + byte, 0) % 3], e);
+                    last = e[e.length - 1];
+                }
+                return k.slice(0, 32);
+            };
+            verify(await hash(U.slice(32, 40)));
+            return aesDecryptRaw(await hash(U.slice(40, 48)), new Uint8Array(16), get('UE').asBytes().slice(0, 32));
+        }
+
+        const pad = Uint8Array.from('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A'.match(/../g), h => parseInt(h, 16));
+        const length = num('V') === 1 ? 5 : num('V') === 4 ? 16 : num('Length', 40) / 8;
+        let key = md5(concatBytes(pad, get('O').asBytes().slice(0, 32), new Uint8Array(Int32Array.of(num('P')).buffer), id,
+            revision >= 4 && get('EncryptMetadata') === PDFBool.False ? [255, 255, 255, 255] : []));
+        if (revision >= 3) for (let i = 0; i < 50; i++) key = md5(key.slice(0, length));
+        key = key.slice(0, length);
+        if (revision === 2) verify(rc4(key, pad));
+        else {
+            let expected = md5(concatBytes(pad, id));
+            for (let i = 0; i < 20; i++) expected = rc4(key.map(byte => byte ^ i), expected);
+            verify(expected);
+        }
+        return key;
+    }
+
+    async function decryptPdf(bytes) {
+        const { PDFParser, PDFObjectStreamParser, PDFXRefStreamParser, PDFWriter, PDFRawStream, PDFDict, PDFArray, PDFString, PDFHexString, PDFName } = PDFLib;
+        const ENDOBJ = Array.from('endobj', c => c.charCodeAt(0));
+
+        // pdf-lib 解析時會馬上展開物件串流，所以解密得插在「讀到物件」和「展開」之間。
+        // 沒給 decrypt 時跳過物件串流：第一趟只是要拿 trailer 裡的加密參數。
+        const parse = (decrypt) => {
+            const parser = PDFParser.forBytesWithOptions(bytes);
+            parser.parseIndirectObject = async function () {
+                const ref = this.parseIndirectObjectHeader();
+                this.skipWhitespaceAndComments();
+                let object = this.parseObject();
+                this.skipWhitespaceAndComments();
+                this.matchKeyword(ENDOBJ);
+                const type = object instanceof PDFRawStream ? object.dict.lookup(PDFName.of('Type')) : null;
+                if (type === PDFName.of('XRef')) { // 交叉引用表本身不加密
+                    // 線性化的檔案有兩段 XRef，只有一段帶加密參數；pdf-lib 每讀一段就整組蓋掉，缺的要補回來
+                    const before = this.context.trailerInfo;
+                    PDFXRefStreamParser.forStream(object).parseIntoContext();
+                    const after = this.context.trailerInfo;
+                    for (const key of Object.keys(before)) after[key] = after[key] || before[key];
+                    return ref;
+                }
+                if (decrypt) object = await decrypt(object, ref);
+                if (type !== PDFName.of('ObjStm')) this.context.assign(ref, object);
+                else if (decrypt) await PDFObjectStreamParser.forStream(object).parseIntoContext();
+                return ref;
+            };
+            return parser.parseDocument();
+        };
+
+        const locked = await parse(null);
+        const { trailerInfo } = locked;
+        const encrypt = locked.lookup(trailerInfo.Encrypt);
+        const idArray = trailerInfo.ID instanceof PDFArray ? trailerInfo.ID : null;
+        const fileKey = await pdfFileKey(encrypt, idArray ? idArray.lookup(0).asBytes() : []);
+        const methodOf = (key) => {
+            if (!encrypt.has(PDFName.of('CF'))) return '/V2';
+            const name = encrypt.lookup(PDFName.of(key));
+            if (!name || name === PDFName.of('Identity')) return '/None';
+            return String(encrypt.lookup(PDFName.of('CF')).lookup(name).lookup(PDFName.of('CFM')));
+        };
+        const streamMethod = methodOf('StmF');
+        const stringMethod = methodOf('StrF');
+
+        const decryptBytes = async (method, data, ref) => {
+            if (method === '/None') return data;
+            let key = fileKey;
+            if (method !== '/AESV3') {
+                const n = ref.objectNumber, g = ref.generationNumber;
+                key = md5(concatBytes(fileKey, [n, n >> 8, n >> 16, g, g >> 8], method === '/AESV2' ? [0x73, 0x41, 0x6c, 0x54] : []))
+                    .slice(0, Math.min(fileKey.length + 5, 16));
+            }
+            if (method === '/V2') return rc4(key, data);
+            // 沒有直接寫長度的串流，pdf-lib 會把結尾的 \r 當成換行吃掉，補回來才湊得成完整區塊
+            if (data.length % 16 === 15) data = concatBytes(data, [13]);
+            data = data.slice(0, data.length - data.length % 16);
+            if (data.length < 32) return new Uint8Array(0);
+            const plain = await aesDecryptRaw(key, data.slice(0, 16), data.slice(16));
+            const padding = plain[plain.length - 1];
+            return padding >= 1 && padding <= 16 ? plain.slice(0, -padding) : plain;
+        };
+        const decryptObject = async (object, ref) => {
+            if (ref === trailerInfo.Encrypt) return object; // 加密參數本身不加密
+            if (object instanceof PDFString || object instanceof PDFHexString) {
+                const plain = await decryptBytes(stringMethod, object.asBytes(), ref);
+                return PDFHexString.of(Array.from(plain, byte => byte.toString(16).padStart(2, '0')).join(''));
+            }
+            if (object instanceof PDFArray) {
+                for (let i = 0; i < object.size(); i++) object.set(i, await decryptObject(object.get(i), ref));
+            } else if (object instanceof PDFDict) {
+                for (const [key, value] of object.entries()) object.set(key, await decryptObject(value, ref));
+            } else if (object instanceof PDFRawStream) {
+                await decryptObject(object.dict, ref);
+                return PDFRawStream.of(object.dict, await decryptBytes(streamMethod, object.contents, ref));
+            }
+            return object;
+        };
+
+        const context = await parse(decryptObject);
+        context.trailerInfo.Encrypt = undefined;
+        return PDFWriter.forContext(context, 5000).serializeToBuffer(); // 每 5000 個物件才讓出一次執行緒，太小會把時間都花在等
+    }
+
     // 生成時每份來源只解析一次。以 File 當 key：索引在生成途中會因為使用者移除檔案而位移
     async function loadSourcePdf(file, cache) {
         if (!cache.has(file)) {
             const doc = await PDFLib.PDFDocument.load(await file.arrayBuffer(), {
                 updateMetadata: false, throwOnInvalidObject: false,
+                parseSpeed: 5000, // 每 5000 個物件才讓出一次執行緒；預設 100，物件多的檔案時間都花在等
             });
             detachPageDests(doc);
             cache.set(file, doc);
