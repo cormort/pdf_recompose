@@ -498,7 +498,8 @@ document.addEventListener('DOMContentLoaded', function() {
             };
             dlg.oncancel = (e) => { e.preventDefault(); done(null); };
             // 外部程式強制關閉 dialog 時（例如測試腳本），仍須 resolve 以避免佇列卡死
-            dlg.onclose = () => done(null);
+            // close 事件是延後送出的：上一個對話框的事件可能在這一個打開後才到，此時 dlg.open 為 true，不能當成取消
+            dlg.onclose = () => { if (!dlg.open) done(null); };
             if (!dlg.open) dlg.showModal();
             if (input) inputEl.select();
         });

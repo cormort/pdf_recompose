@@ -2585,6 +2585,63 @@ const styleR = await pageR.evaluate(() => {
 });
 check(styleR.color !== 'rgb(255, 255, 255)' && styleR.overflow <= 0, '右側旋轉鈕看得見、縮圖頁碼不超出卡片', JSON.stringify(styleR));
 
+// 26.14 上一個對話框剛關就開下一個，下一個不能被上一個遲到的 close 事件取消
+await resetPageR();
+const dividersR = await pageR.evaluate(async () => {
+    const dlg = document.getElementById('askDialog');
+    const tick = () => new Promise(r => setTimeout(r, 0));
+    const pending = [addSectionDivider()];
+    await tick();
+    document.getElementById('askDialogInput').value = '甲';
+    document.getElementById('askDialogOk').click();
+    await pending[0];
+    pending.push(addSectionDivider());
+    await tick();
+    dlg.dispatchEvent(new Event('close')); // 遲到的事件時間點不固定，直接補送一次
+    const stillOpen = dlg.open;
+    document.getElementById('askDialogInput').value = '乙';
+    document.getElementById('askDialogOk').click();
+    await pending[1];
+    return [stillOpen, document.querySelectorAll('.selected-divider-item').length];
+});
+check(JSON.stringify(dividersR) === '[true,2]', '連續開兩個對話框，第二個不會自己關掉', JSON.stringify(dividersR));
+
+// 26.15 目錄與浮水印的每個中文字都要真的畫得出來。只檢查抽得到文字不夠：
+// fontkit 對用字少的子集會寫出錯位的 loca，約一半的字變成空白，但文字層完全正常
+await loadAndAddR(rawFile);
+await setR({ addTocCheckbox: true });
+await pageR.evaluate(async () => {
+    const pending = addSectionDivider();
+    await new Promise(r => setTimeout(r, 0));
+    document.getElementById('askDialogInput').value = '國土管理預算執行情形與內部審核講義';
+    document.getElementById('askDialogOk').click();
+    await pending;
+    moveLastItemTo(0);
+});
+const missingGlyphs = await pageR.evaluate(async (d) => {
+    const page = await (await pdfjsLib.getDocument({ data: Uint8Array.from(atob(d), c => c.charCodeAt(0)) }).promise).getPage(1);
+    const viewport = page.getViewport({ scale: 3 });
+    const canvas = Object.assign(document.createElement('canvas'), { width: viewport.width, height: viewport.height });
+    const ctx = canvas.getContext('2d');
+    await page.render({ canvasContext: ctx, viewport, intent: 'print' }).promise;
+    const missing = [];
+    let total = 0;
+    for (const item of (await page.getTextContent()).items) {
+        if (!/^[\u4e00-\u9fff]+$/.test(item.str)) continue;
+        const size = item.width / item.str.length * 3;
+        const [x, y] = viewport.convertToViewportPoint(item.transform[4], item.transform[5]);
+        [...item.str].forEach((ch, i) => {
+            total++;
+            const px = ctx.getImageData(x + i * size, y - size * 0.85, size, size).data;
+            let ink = 0;
+            for (let k = 0; k < px.length; k += 4) if (px[k + 3] > 0 && px[k] < 128) ink++;
+            if (ink < 10) missing.push(ch);
+        });
+    }
+    return { total, missing: missing.join('') };
+}, await genPreviewR());
+check(missingGlyphs.total >= 19 && missingGlyphs.missing === '', '目錄的每個中文字都有畫出來', JSON.stringify(missingGlyphs));
+
 check(errorsR.length === 0, '第三輪回歸測試全程無 pageerror／console error', errorsR.slice(0, 3).join(' | '));
 
 await browser.close();

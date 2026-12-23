@@ -70,6 +70,8 @@
 
 *   所有 PDF 都在瀏覽器記憶體內處理，**不會上傳**到任何伺服器；本專案沒有任何後端。
 *   函式庫全部隨 repo 附帶（`pdf.min.js`／`pdf.worker.min.js`＝pdf.js 3.11.174、`pdf-lib.min.js`、`fontkit.umd.min.js`、`sortable.min.js` 1.15.6；`cmaps/`＝pdf.js 的 CMap 檔，讀取沒有內嵌字型的中日韓 PDF 時才會載入），**不從 CDN 載入**，封閉網路也能用。
+*   `fontkit.umd.min.js` 改過一處：子集字型的 `loca` 表一律用長格式（`this.version=1`）。原版在用字少時寫成短格式，
+    而思源黑體有一半字形長度是奇數，會讓約一半的中文字變成空白。更新這個檔案時要重新套用（`verify.mjs` 會檢查）。
 *   唯一的對外連線是 Google Analytics（`googletagmanager.com`）的瀏覽量統計，送出的是頁面與瀏覽器資訊，**不含檔名或 PDF 內容**；要完全離線可封鎖該網域，功能不受影響。
 
 ## ✅ 驗證
@@ -116,7 +118,7 @@ npm test        # = node verify.mjs，需要 playwright
   後面緊接另一個小節的空章節不列入產出的目錄；統一頁面尺寸後超連結範圍跟著內容縮放（含旋轉頁）。
 *   非 pdf-lib 產生的 PDF（手寫 fixture）：單一 stream 的內容能縮放、裁白邊＋拼版不會空白、拼版依 CropBox、
   具名目的地的連結、沒有內嵌字型的中文、各種加密檔能解開（需要密碼的擋下）、帶 EXIF 的圖片重壓不轉向、
-  生成途中移除檔案不會輸出錯的頁、略過的頁會列出來。
+  生成途中移除檔案不會輸出錯的頁、略過的頁會列出來、目錄的每個中文字都真的畫得出來。
 
 需要 playwright 時：`npm i -D playwright && npx playwright install chromium`，
 或指定既有安裝位置：`PW_MODULE=/path/to/playwright/index.js node verify.mjs`。
